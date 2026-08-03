@@ -801,6 +801,93 @@ async def test_wait_for_send_text_passes_message_thread_id(signer_factory):
 
 
 @pytest.mark.asyncio
+async def test_preload_recent_messages_loads_two_messages(monkeypatch, signer_factory):
+    signer = signer_factory()
+    signer.context = signer.ensure_ctx()
+    chat = SignChatV3(
+        chat_id=123,
+        actions=[ClickKeyboardByTextAction(text="主菜单")],
+    )
+    history = [
+        SimpleNamespace(id=2, message_thread_id=None),
+        SimpleNamespace(id=1, message_thread_id=None),
+    ]
+    calls = []
+
+    async def fake_get_chat_history(chat_id, limit):
+        calls.append((chat_id, limit))
+        for message in history:
+            yield message
+
+    monkeypatch.setattr(signer.app, "get_chat_history", fake_get_chat_history)
+
+    await signer.preload_recent_messages(chat)
+
+    route_key = signer.get_route_key(123, None)
+    assert calls == [(123, 2)]
+    assert list(signer.context.chat_messages[route_key].values()) == history
+
+
+@pytest.mark.asyncio
+async def test_preload_recent_messages_filters_message_thread(
+    monkeypatch, signer_factory
+):
+    signer = signer_factory()
+    signer.context = signer.ensure_ctx()
+    chat = SignChatV3(
+        chat_id=-1003763902761,
+        message_thread_id=11,
+        actions=[ClickKeyboardByTextAction(text="签到")],
+    )
+    matching = SimpleNamespace(id=2, message_thread_id=11)
+    other_thread = SimpleNamespace(id=1, message_thread_id=12)
+
+    async def fake_get_chat_history(chat_id, limit):
+        del chat_id, limit
+        for message in [matching, other_thread]:
+            yield message
+
+    monkeypatch.setattr(signer.app, "get_chat_history", fake_get_chat_history)
+
+    await signer.preload_recent_messages(chat)
+
+    route_key = signer.get_route_key(-1003763902761, 11)
+    assert list(signer.context.chat_messages[route_key].values()) == [matching]
+
+
+@pytest.mark.asyncio
+async def test_sign_a_chat_preloads_history_for_click_first_action(signer_factory):
+    signer = signer_factory()
+    signer.context = signer.ensure_ctx()
+    action = ClickKeyboardByTextAction(text="主菜单")
+    chat = SignChatV3(chat_id=123, actions=[action], action_interval=0)
+    signer.preload_recent_messages = AsyncMock(return_value=None)
+    signer.wait_for = AsyncMock(return_value=None)
+
+    await signer.sign_a_chat(chat)
+
+    signer.preload_recent_messages.assert_awaited_once_with(chat)
+    signer.wait_for.assert_awaited_once_with(chat, action)
+
+
+@pytest.mark.asyncio
+async def test_sign_a_chat_does_not_preload_history_for_send_first_action(
+    signer_factory,
+):
+    signer = signer_factory()
+    signer.context = signer.ensure_ctx()
+    action = SendTextAction(text="/start")
+    chat = SignChatV3(chat_id=123, actions=[action], action_interval=0)
+    signer.preload_recent_messages = AsyncMock(return_value=None)
+    signer.wait_for = AsyncMock(return_value=None)
+
+    await signer.sign_a_chat(chat)
+
+    signer.preload_recent_messages.assert_not_awaited()
+    signer.wait_for.assert_awaited_once_with(chat, action)
+
+
+@pytest.mark.asyncio
 async def test_resolve_chat_route_key_supports_username(monkeypatch, signer_factory):
     signer = signer_factory()
     signer.context = signer.ensure_ctx()

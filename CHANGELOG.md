@@ -3,8 +3,11 @@
 ## 版本变动日志
 
 ### 未发布
+- 签到任务支持以键盘点击等被动动作开头；执行前自动读取目标聊天最近 2 条消息，无需先发送文本唤起 Bot
 - 新增 `CLICK_KEYBOARD_BY_SEQUENCE`（`action: 6`）动作：动态识别题目中的“从左往右”或“从右往左”及目标序列，并按要求连续点击 InlineKeyboard 按钮，无需使用大模型
 - 支持通过 `click_interval` 配置连续点击间隔；方向或目标未知、缺失或存在歧义时拒绝点击
+- WebUI 新增签到任务运行管理，可直接启动、停止或立即运行任务
+- WebUI 支持按 Telegram 账号持久化自动启动状态，并在容器重启后恢复任务
 
 ### 0.9.0b2
 - 修复连续动作处理中已消费消息占位导致 `wait_for` 崩溃的问题
@@ -107,8 +110,11 @@
 ## Changelog
 
 ### Unreleased
+- Allow signer tasks to start with a keyboard or other response action by loading the target chat's two most recent messages before execution
 - Add the `CLICK_KEYBOARD_BY_SEQUENCE` action (`action: 6`), which dynamically recognizes the “从左往右” (left-to-right) or “从右往左” (right-to-left) prompt and its target sequence, then continuously clicks the requested InlineKeyboard buttons without using an LLM
 - Support configuring the delay between clicks with `click_interval`; refuse to click when the direction or targets are unknown, missing, or ambiguous
+- Add WebUI controls to start, stop, and immediately run signer tasks
+- Persist per-account WebUI autostart state and restore enabled tasks after a container restart
 
 ### 0.9.0b2
 - Fix `wait_for` crashes caused by consumed message placeholders during multi-action flows

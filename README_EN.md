@@ -37,6 +37,20 @@ pip install "tg-signer[gui]"
 
 ![webgui](./assets/webui.jpeg)
 
+The **Task Runtime** page in the WebUI can manage signer tasks directly:
+
+- start a persistent scheduled task;
+- stop a task and disable its automatic restart;
+- run a task immediately, ignoring today's previous run;
+- select tasks for each Telegram account; and
+- restore enabled tasks after the container or WebUI restarts.
+
+The WebUI discovers `<account>.session` files in the configured session
+directory. The Docker image defaults to the current `/opt/tg-signer` directory.
+You can change it under **Basic Settings** or set `TG_SIGNER_SESSION_DIR`.
+The autostart list is stored in `<workdir>/webui_tasks.json`; it contains task
+and account names and paths, but no login credentials.
+
 ### Docker
 
 #### GitHub Container Registry
@@ -268,6 +282,26 @@ Daily check-in time (time or crontab expression, such as '06:00:00' or '0 6 * * 
 Random time deviation in seconds (default is 0): 300
 ```
 
+#### Start a Check-in from a Button in Recent History
+
+When the first action does not send text or Dice, the task loads the two most
+recent messages from the target Telegram chat before execution and reuses the
+existing keyboard-click action. For example, it can click `Main Menu` first and
+then click the newly displayed `Daily Check-in` button without sending `/start`:
+
+```json
+{
+  "actions": [
+    {"action": 3, "text": "Main Menu"},
+    {"action": 3, "text": "Daily Check-in"}
+  ]
+}
+```
+
+Recent messages are loaded only for the current run and are not persisted
+locally. History is not loaded when the first action sends text or Dice, which
+prevents an old keyboard from interfering with the bot's new response.
+
 #### Click Keyboard Buttons in the Prompted Sequence
 
 The `CLICK_KEYBOARD_BY_SEQUENCE` action (`action: 6`) dynamically recognizes
@@ -493,6 +527,7 @@ run `tree .signer`, you will see:
 .signer
 ├── .openai_config.json  # Optional LLM configuration
 ├── data.sqlite3  # SQLite check-in record database
+├── webui_tasks.json  # Signer tasks restored by the WebUI
 ├── monitors  # Monitor tasks
 │   ├── my_monitor  # Monitor task name
 │       └── config.json  # Monitor configuration

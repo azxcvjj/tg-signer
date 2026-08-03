@@ -762,6 +762,7 @@ class UserSignerWorkerContext(BaseModel):
 class UserSigner(BaseUserWorker[SignConfigV3]):
     _workdir = ".signer"
     _tasks_dir = "signs"
+    _recent_message_limit = 2
     cfg_cls = SignConfigV3
     context: UserSignerWorkerContext
 
@@ -833,13 +834,6 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 action = SupportAction(int(action_str))
                 if action not in available_actions:
                     raise ValueError(f"不支持的动作: {action}")
-                if len(actions) == 0 and action not in [
-                    SupportAction.SEND_TEXT,
-                    SupportAction.SEND_DICE,
-                ]:
-                    raise ValueError(
-                        f"第一个动作必须为「{SupportAction.SEND_TEXT.desc}」或「{SupportAction.SEND_DICE.desc}」"
-                    )
                 if action == SupportAction.SEND_TEXT:
                     text = local_input_("输入要发送的文本: ")
                     actions.append(SendTextAction(text=text))
@@ -1012,12 +1006,39 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         chat: SignChatV3,
     ):
         self.log(f"开始执行: \n{chat}")
+        if chat.actions and not isinstance(
+            chat.actions[0], (SendTextAction, SendDiceAction)
+        ):
+            await self.preload_recent_messages(chat)
         for action in chat.actions:
             self.log(f"等待处理动作: {action}")
             await self.wait_for(chat, action)
             self.log(f"处理完成: {action}")
             self.context.waiting_message = None
             await asyncio.sleep(chat.action_interval)
+
+    async def preload_recent_messages(self, chat: SignChatV3) -> None:
+        """Load recent Telegram messages for a task that starts with a reply action."""
+
+        async def load_history():
+            messages = []
+            async for message in self.app.get_chat_history(
+                chat.chat_id, limit=self._recent_message_limit
+            ):
+                if (
+                    chat.message_thread_id is not None
+                    and getattr(message, "message_thread_id", None)
+                    != chat.message_thread_id
+                ):
+                    continue
+                messages.append(message)
+            return messages
+
+        messages = await self._call_telegram_api("messages.GetHistory", load_history)
+        route_key = self.get_runtime_route_key(chat)
+        for message in messages:
+            self.context.chat_messages[route_key][message.id] = message
+        self.log(f"已载入最近 {len(messages)} 条消息")
 
     async def run(
         self, num_of_dialogs=20, only_once: bool = False, force_rerun: bool = False

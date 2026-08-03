@@ -24,6 +24,11 @@ from tg_signer.webui.data import (
 )
 from tg_signer.webui.interactive import InteractiveSignerConfig
 from tg_signer.webui.schema_utils import clean_schema
+from tg_signer.webui.task_manager import (
+    TaskSpec,
+    list_session_accounts,
+    task_manager,
+)
 
 SIGNER_TEMPLATE: Dict[str, object] = {
     "chats": [
@@ -72,12 +77,18 @@ AUTH_STORAGE_KEY = "tg_signer_gui_auth_code"
 class UIState:
     def __init__(self) -> None:
         self.workdir: Path = get_workdir(DEFAULT_WORKDIR)
+        self.session_dir: Path = Path(
+            os.environ.get("TG_SIGNER_SESSION_DIR", ".")
+        ).expanduser()
         self.log_path: Path = DEFAULT_LOG_FILE
         self.log_limit: int = 200
         self.record_filter: str = ""
 
     def set_workdir(self, path_str: str) -> None:
         self.workdir = get_workdir(Path(path_str).expanduser())
+
+    def set_session_dir(self, path_str: str) -> None:
+        self.session_dir = Path(path_str).expanduser()
 
     def set_log_path(self, path_str: str) -> None:
         self.log_path = Path(path_str).expanduser()
@@ -286,6 +297,206 @@ class SignerBlock(BaseConfigBlock):
             initial_name=initial_name,
         )
         wizard.open()
+
+
+class TaskRuntimeBlock:
+    def __init__(self) -> None:
+        self.autostart_choices: dict[tuple[str, str], bool] = {}
+        self.status_labels: dict[str, object] = {}
+        with ui.card().classes("w-full shadow-md"):
+            ui.label("签到任务运行管理").classes("text-lg font-semibold")
+            ui.label(
+                "启动任务后会在 WebUI 容器内持续等待签到时间；停止任务会同时取消自动恢复。"
+            ).classes("text-sm text-gray-500")
+            with ui.row().classes("items-end w-full gap-3"):
+                self.account_select = ui.select(
+                    label="Telegram 账号",
+                    options=[],
+                    on_change=lambda _e: self.refresh(),
+                ).classes("min-w-[240px]")
+                self.dialog_count = ui.number(
+                    label="读取最近对话数",
+                    value=50,
+                    min=1,
+                    step=1,
+                ).classes("w-40")
+                ui.button("刷新任务", icon="refresh", on_click=self.refresh).props(
+                    "outline"
+                )
+            self.account_hint = ui.label("").classes("text-sm text-gray-500")
+            self.container = ui.column().classes("w-full gap-2")
+        ui.timer(2.0, self.refresh_statuses)
+        self.refresh()
+
+    def __call__(self) -> None:
+        self.refresh()
+
+    def _selected_account(self) -> str:
+        return str(self.account_select.value or "").strip()
+
+    def _spec(self, task_name: str) -> TaskSpec:
+        return TaskSpec(
+            task_name=task_name,
+            account=self._selected_account(),
+            workdir=state.workdir,
+            session_dir=state.session_dir,
+            num_of_dialogs=int(self.dialog_count.value or 50),
+        )
+
+    @staticmethod
+    def _status_text(snapshot) -> tuple[str, str]:
+        labels = {
+            "stopped": "已停止",
+            "starting": "启动中",
+            "running": "运行中",
+            "stopping": "停止中",
+            "error": "运行失败",
+        }
+        text = labels.get(snapshot.state, snapshot.state)
+        color = {
+            "running": "text-positive",
+            "starting": "text-primary",
+            "stopping": "text-warning",
+            "error": "text-negative",
+        }.get(snapshot.state, "text-gray-500")
+        if snapshot.run_once_active:
+            text += " · 正在立即运行"
+            color = "text-primary"
+        if snapshot.error:
+            text += f" · {snapshot.error}"
+        if snapshot.run_once_error:
+            text += f" · 单次运行失败: {snapshot.run_once_error}"
+            color = "text-negative"
+        return text, color
+
+    def refresh(self) -> None:
+        accounts = list_session_accounts(state.session_dir)
+        selected = self._selected_account()
+        self.account_select.options = accounts
+        if selected in accounts:
+            self.account_select.value = selected
+        else:
+            env_account = (os.environ.get("TG_ACCOUNT") or "").strip()
+            self.account_select.value = (
+                env_account
+                if env_account in accounts
+                else (accounts[0] if accounts else None)
+            )
+        self.account_select.update()
+
+        if accounts:
+            self.account_hint.text = f"Session 目录: {state.session_dir}"
+        else:
+            self.account_hint.text = (
+                f"未在 {state.session_dir} 找到 *.session，请先登录 Telegram 账号。"
+            )
+        self.account_hint.update()
+
+        self.container.clear()
+        self.status_labels.clear()
+        task_names = list_task_names("signer", state.workdir)
+        with self.container:
+            if not task_names:
+                ui.label("暂无签到任务，请先在配置管理中添加。").classes(
+                    "text-gray-500"
+                )
+                return
+            if not self._selected_account():
+                ui.label("没有可用的 Telegram Session，暂时无法运行任务。").classes(
+                    "text-warning"
+                )
+                return
+            for task_name in task_names:
+                spec = self._spec(task_name)
+                snapshot = task_manager.snapshot(spec)
+                choice_key = (spec.account, task_name)
+                if choice_key not in self.autostart_choices:
+                    self.autostart_choices[choice_key] = task_manager.is_autostart(spec)
+                with ui.card().classes("w-full"):
+                    with ui.row().classes("items-center justify-between w-full gap-3"):
+                        with ui.column().classes("gap-0"):
+                            ui.label(task_name).classes("font-semibold")
+                            status_text, status_color = self._status_text(snapshot)
+                            status_label = ui.label(status_text).classes(
+                                f"text-sm {status_color}"
+                            )
+                            self.status_labels[task_name] = status_label
+                        autostart_switch = ui.switch(
+                            "容器重启后自动启动",
+                            value=self.autostart_choices[choice_key],
+                            on_change=lambda e, name=task_name: (
+                                self._set_autostart_choice(name, bool(e.value))
+                            ),
+                        )
+                        with ui.row().classes("gap-2"):
+                            ui.button(
+                                "启动",
+                                icon="play_arrow",
+                                color="positive",
+                                on_click=lambda _e, name=task_name, switch=autostart_switch: (
+                                    self.start_task(name, bool(switch.value))
+                                ),
+                            )
+                            ui.button(
+                                "停止",
+                                icon="stop",
+                                color="negative",
+                                on_click=lambda _e, name=task_name: self.stop_task(
+                                    name
+                                ),
+                            ).props("outline")
+                            ui.button(
+                                "立即运行一次",
+                                icon="bolt",
+                                on_click=lambda _e, name=task_name: self.run_task_once(
+                                    name
+                                ),
+                            ).props("outline")
+
+    def _set_autostart_choice(self, task_name: str, enabled: bool) -> None:
+        spec = self._spec(task_name)
+        self.autostart_choices[(spec.account, task_name)] = enabled
+        try:
+            task_manager.set_autostart(spec, enabled)
+        except Exception as exc:  # noqa: BLE001
+            notify_error(exc)
+
+    async def start_task(self, task_name: str, autostart: bool) -> None:
+        try:
+            spec = self._spec(task_name)
+            await task_manager.start(spec, autostart=autostart)
+            ui.notify(f"任务 {task_name} 已启动", type="positive")
+        except Exception as exc:  # noqa: BLE001
+            notify_error(exc)
+        self.refresh_statuses()
+
+    async def stop_task(self, task_name: str) -> None:
+        try:
+            spec = self._spec(task_name)
+            await task_manager.stop(spec, disable_autostart=True)
+            self.autostart_choices[(spec.account, task_name)] = False
+            ui.notify(f"任务 {task_name} 已停止", type="positive")
+        except Exception as exc:  # noqa: BLE001
+            notify_error(exc)
+        self.refresh()
+
+    async def run_task_once(self, task_name: str) -> None:
+        try:
+            await task_manager.run_once(self._spec(task_name))
+            ui.notify(f"任务 {task_name} 已开始立即运行", type="positive")
+        except Exception as exc:  # noqa: BLE001
+            notify_error(exc)
+        self.refresh_statuses()
+
+    def refresh_statuses(self) -> None:
+        if not self._selected_account():
+            return
+        for task_name, label in self.status_labels.items():
+            snapshot = task_manager.snapshot(self._spec(task_name))
+            text, color = self._status_text(snapshot)
+            label.text = text
+            label.classes(replace=f"text-sm {color}")
+            label.update()
 
 
 class MonitorBlock(BaseConfigBlock):
@@ -532,16 +743,26 @@ def top_controls(on_refresh: Callable[[], None]) -> None:
                 value=str(state.workdir),
                 placeholder=".signer",
             ).classes("w-full")
+            session_dir_input = ui.input(
+                label="Telegram Session 目录",
+                value=str(state.session_dir),
+                placeholder=".",
+            ).classes("w-full")
             ui.button(
                 "应用并刷新",
                 color="primary",
-                on_click=lambda: _apply_paths(workdir_input, on_refresh),
+                on_click=lambda: _apply_paths(
+                    workdir_input, session_dir_input, on_refresh
+                ),
             )
 
 
-def _apply_paths(workdir_input, on_refresh: Callable[[], None]) -> None:
+def _apply_paths(
+    workdir_input, session_dir_input, on_refresh: Callable[[], None]
+) -> None:
     try:
         state.set_workdir(workdir_input.value or str(DEFAULT_WORKDIR))
+        state.set_session_dir(session_dir_input.value or ".")
         ui.notify(f"已切换工作目录: {state.workdir}", type="positive")
     except Exception as exc:  # noqa: BLE001
         notify_error(exc)
@@ -565,6 +786,7 @@ def _build_dashboard(container) -> None:
 
         with ui.tabs().classes("w-full") as tabs:
             tab_configs = ui.tab("配置管理")
+            tab_runtime = ui.tab("任务运行")
             tab_users = ui.tab("用户信息")
             tab_records = ui.tab("签到记录")
             tab_logs = ui.tab("日志")
@@ -589,6 +811,13 @@ def _build_dashboard(container) -> None:
                         )
                     with ui.tab_panel(tab_monitor):
                         refreshers.append(MonitorBlock(MONITOR_TEMPLATE))
+
+            with ui.tab_panel(tab_runtime):
+                ui.label(
+                    "直接启动、停止或立即运行签到任务；无需再进入容器执行命令。"
+                ).classes("text-gray-600")
+                runtime_block = TaskRuntimeBlock()
+                refreshers.append(runtime_block)
 
             with ui.tab_panel(tab_users):
                 ui.label("查看当前已登录账户信息 (users/*/me.json)。").classes(
@@ -677,7 +906,24 @@ def build_ui(auth_code: str = None) -> None:
     _auth_gate(root, auth_code, render_dashboard)
 
 
+_runtime_hooks_registered = False
+
+
+def _register_runtime_hooks() -> None:
+    global _runtime_hooks_registered
+    if _runtime_hooks_registered:
+        return
+
+    async def restore_tasks() -> None:
+        await task_manager.restore_autostart(state.workdir)
+
+    app.on_startup(restore_tasks)
+    app.on_shutdown(task_manager.shutdown)
+    _runtime_hooks_registered = True
+
+
 def main(host: str = None, port: int = None, storage_secret: str = None) -> None:
+    _register_runtime_hooks()
     ui.run(
         build_ui,
         title="TG Signer WebUI",

@@ -54,6 +54,11 @@ docker run -d --name tg-signer-webui \
   ghcr.io/amchii/tg-signer:latest-webui
 ```
 
+WebUI 镜像启动后，可在“任务运行”页面直接选择 Telegram 账号，并对签到任务执行
+“启动”“停止”或“立即运行一次”。勾选“容器重启后自动启动”后，自动启动设置会保存到
+挂载工作目录的 `.signer/webui_tasks.json`。Session 默认从 `/opt/tg-signer`
+读取，也可设置 `TG_SIGNER_SESSION_DIR` 或在 WebUI 基础设置中修改。
+
 ## 使用Dockerfile
 
 * ### 构建镜像：

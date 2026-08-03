@@ -41,6 +41,19 @@ pip install "tg-signer[gui]"
 
 ![webgui](./assets/webui.jpeg)
 
+WebUI 的“任务运行”页面可以直接管理签到任务：
+
+- 启动长期定时任务
+- 停止任务并取消自动启动
+- 忽略当日执行记录，立即运行一次
+- 为每个 Telegram 账号选择要运行的任务
+- 容器或 WebUI 重启后自动恢复已启用的任务
+
+WebUI 会从 Session 目录读取 `<account>.session`。Docker 镜像的默认 Session
+目录为当前工作目录 `/opt/tg-signer`；也可以在“基础设置”中修改，或通过
+`TG_SIGNER_SESSION_DIR` 环境变量指定。自动启动列表保存在
+`<workdir>/webui_tasks.json`，其中只记录任务名、账号名和路径，不保存登录凭据。
+
 
 ### Docker
 
@@ -261,6 +274,24 @@ tg-signer run linuxdo
 签到时间误差随机秒数（默认为0）: 300
 ```
 
+#### 从历史消息上的按钮开始签到
+
+当第一个动作不是“发送普通文本”或“发送 Dice”时，任务会在执行前从 Telegram
+读取目标聊天最近 2 条消息，并复用现有的键盘点击能力。因此可以直接将“主菜单”
+配置为第一个动作，再点击新出现的“每日签到”按钮，无需先发送 `/start`：
+
+```json
+{
+  "actions": [
+    {"action": 3, "text": "主菜单"},
+    {"action": 3, "text": "每日签到"}
+  ]
+}
+```
+
+历史消息只在当前执行期间加载，不会持久化到本地。若第一个动作是发送文本或 Dice，
+则不会加载历史消息，以免旧键盘干扰 Bot 的新回复。
+
 #### 按提示顺序点击键盘
 
 动作 `CLICK_KEYBOARD_BY_SEQUENCE`（`action: 6`）会动态识别题目中的“从左往右”或
@@ -471,6 +502,7 @@ tg-signer monitor run my_monitor
 .signer
 ├── .openai_config.json  # 可选，大模型配置
 ├── data.sqlite3  # SQLite 签到记录库
+├── webui_tasks.json  # WebUI 自动启动的签到任务
 ├── monitors  # 监控
 │   ├── my_monitor  # 监控任务名
 │       └── config.json  # 监控配置

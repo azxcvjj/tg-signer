@@ -429,15 +429,6 @@ class InteractiveSignerConfig:
                     if not d_actions:
                         raise ValueError("至少需要配置一个动作")
 
-                    first_action = d_actions[0]
-                    if first_action.action not in [
-                        SupportAction.SEND_TEXT,
-                        SupportAction.SEND_DICE,
-                    ]:
-                        raise ValueError(
-                            f"第一个动作必须为「{SupportAction.SEND_TEXT.desc}」或「{SupportAction.SEND_DICE.desc}」"
-                        )
-
                     message_thread_id = None
                     if use_thread_input.value:
                         if thread_id_input.value in [None, ""]:
