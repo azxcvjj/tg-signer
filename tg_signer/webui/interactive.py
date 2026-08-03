@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from tg_signer.config import (
     ActionT,
     ChooseOptionByImageAction,
+    ClickKeyboardBySequenceAction,
     ClickKeyboardByTextAction,
     ReplyByCalculationProblemAction,
     SendDiceAction,
@@ -308,6 +309,8 @@ class InteractiveSignerConfig:
                                 detail = action.dice
                             elif isinstance(action, ClickKeyboardByTextAction):
                                 detail = action.text
+                            elif isinstance(action, ClickKeyboardBySequenceAction):
+                                detail = f"点击间隔 {action.click_interval:g} 秒"
 
                             ui.label(f"{desc} {detail}").classes("text-sm")
                             ui.button(
@@ -358,6 +361,16 @@ class InteractiveSignerConfig:
                                 ui.label("将使用AI回答计算题").classes(
                                     "text-sm text-gray-500"
                                 )
+                            elif t == SupportAction.CLICK_KEYBOARD_BY_SEQUENCE:
+                                ui.label(
+                                    "自动读取提示方向与目标顺序，并依次点击对应按钮"
+                                ).classes("text-sm text-gray-500")
+                                inputs["click_interval"] = ui.number(
+                                    label="每次点击间隔（秒）",
+                                    value=0.3,
+                                    min=0,
+                                    step=0.1,
+                                ).classes("w-full")
 
                     act_type.on_value_change(update_fields)
                     update_fields()  # Init
@@ -382,6 +395,10 @@ class InteractiveSignerConfig:
                                 new_action = ChooseOptionByImageAction()
                             elif t == SupportAction.REPLY_BY_CALCULATION_PROBLEM:
                                 new_action = ReplyByCalculationProblemAction()
+                            elif t == SupportAction.CLICK_KEYBOARD_BY_SEQUENCE:
+                                new_action = ClickKeyboardBySequenceAction(
+                                    click_interval=inputs["click_interval"].value
+                                )
 
                             if new_action:
                                 d_actions.append(new_action)

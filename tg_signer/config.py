@@ -202,6 +202,7 @@ class SupportAction(int, Enum):
     CLICK_KEYBOARD_BY_TEXT = 3  # 根据文本点击键盘
     CHOOSE_OPTION_BY_IMAGE = 4  # 根据图片选择选项
     REPLY_BY_CALCULATION_PROBLEM = 5  # 回复计算题
+    CLICK_KEYBOARD_BY_SEQUENCE = 6  # 按提示顺序点击键盘
 
     @property
     def desc(self):
@@ -211,6 +212,7 @@ class SupportAction(int, Enum):
             SupportAction.CLICK_KEYBOARD_BY_TEXT: "根据文本点击键盘",
             SupportAction.CHOOSE_OPTION_BY_IMAGE: "根据图片选择选项",
             SupportAction.REPLY_BY_CALCULATION_PROBLEM: "回复计算题",
+            SupportAction.CLICK_KEYBOARD_BY_SEQUENCE: "按提示顺序点击键盘",
         }[self]
 
 
@@ -247,12 +249,20 @@ class ReplyByCalculationProblemAction(SignAction):
     )
 
 
+class ClickKeyboardBySequenceAction(SignAction):
+    action: Literal[SupportAction.CLICK_KEYBOARD_BY_SEQUENCE] = (
+        SupportAction.CLICK_KEYBOARD_BY_SEQUENCE
+    )
+    click_interval: float = Field(default=0.3, ge=0)
+
+
 ActionT: TypeAlias = Union[
     SendTextAction,
     SendDiceAction,
     ClickKeyboardByTextAction,
     ChooseOptionByImageAction,
     ReplyByCalculationProblemAction,
+    ClickKeyboardBySequenceAction,
 ]
 
 
@@ -327,6 +337,8 @@ class SignChatV3(BaseJSONConfig):
                     action.text[:15] + "..." if len(action.text) > 15 else action.text
                 )
                 details = f"Click: {text_preview}"
+            elif isinstance(action, ClickKeyboardBySequenceAction):
+                details = f"Interval: {action.click_interval}s"
 
             if details:
                 action_text = f"{i}. [{action_type}] {details}"

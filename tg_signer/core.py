@@ -4,7 +4,9 @@ import logging
 import os
 import pathlib
 import random
+import re
 import time
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from datetime import time as dt_time
@@ -46,6 +48,7 @@ from tg_signer.config import (
     BaseJSONConfig,
     ChatId,
     ChooseOptionByImageAction,
+    ClickKeyboardBySequenceAction,
     ClickKeyboardByTextAction,
     HttpCallback,
     MatchConfig,
@@ -117,6 +120,15 @@ def _get_inline_keyboard_buttons(message: Message) -> list[InlineKeyboardButton]
         for button in row
         if button.text
     ]
+
+
+def _without_emoji_variation_selectors(text: str) -> str:
+    normalized_text = unicodedata.normalize("NFC", text)
+    return normalized_text.replace("\ufe0e", "").replace("\ufe0f", "")
+
+
+_SEQUENCE_TARGET_RE = re.compile(r"依次点击\s*[:：]\s*(?P<targets>.+)", re.DOTALL)
+_SEQUENCE_SEPARATORS = frozenset(" \t\r\n,，、;；|/→＞>")
 
 
 def readable_chat(chat: Chat):
@@ -837,6 +849,14 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 elif action == SupportAction.CLICK_KEYBOARD_BY_TEXT:
                     text_of_btn_to_click = local_input_("键盘中需要点击的按钮文本: ")
                     actions.append(ClickKeyboardByTextAction(text=text_of_btn_to_click))
+                elif action == SupportAction.CLICK_KEYBOARD_BY_SEQUENCE:
+                    interval_str = local_input_(
+                        "连续点击按钮的间隔秒数（直接回车使用 0.3）: "
+                    ).strip()
+                    click_interval = float(interval_str) if interval_str else 0.3
+                    actions.append(
+                        ClickKeyboardBySequenceAction(click_interval=click_interval)
+                    )
                 elif action == SupportAction.CHOOSE_OPTION_BY_IMAGE:
                     print_to_user(
                         "图片识别将使用大模型回答，请确保大模型支持图片识别。"
@@ -1184,6 +1204,97 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                         return True
         return False
 
+    async def _click_keyboard_by_sequence(
+        self, action: ClickKeyboardBySequenceAction, message: Message
+    ) -> bool:
+        text = _get_message_text(message)
+        left_to_right = any(
+            marker in text for marker in ("从左往右", "从左向右", "从左到右")
+        )
+        right_to_left = any(
+            marker in text for marker in ("从右往左", "从右向左", "从右到左")
+        )
+        if left_to_right == right_to_left:
+            self.log("未识别到唯一的按钮点击方向", level="WARNING")
+            return False
+
+        target_match = _SEQUENCE_TARGET_RE.search(text)
+        if not target_match:
+            self.log("未找到‘依次点击：’后的目标序列", level="WARNING")
+            return False
+
+        buttons = _get_inline_keyboard_buttons(message)
+        if not buttons:
+            return False
+
+        buttons_by_text: defaultdict[str, list[InlineKeyboardButton]] = defaultdict(
+            list
+        )
+        for button in buttons:
+            normalized_text = _without_emoji_variation_selectors(button.text).strip()
+            if normalized_text:
+                buttons_by_text[normalized_text].append(button)
+
+        target_text = _without_emoji_variation_selectors(
+            target_match.group("targets")
+        ).strip()
+        target_button_texts: list[str] = []
+        offset = 0
+        while offset < len(target_text):
+            if target_text[offset] in _SEQUENCE_SEPARATORS:
+                offset += 1
+                continue
+            matches = [
+                button_text
+                for button_text in buttons_by_text
+                if target_text.startswith(button_text, offset)
+            ]
+            if len(matches) != 1:
+                self.log(
+                    "目标序列中存在缺失或歧义的按钮文本",
+                    level="WARNING",
+                )
+                return False
+            target_button_text = matches[0]
+            target_button_texts.append(target_button_text)
+            offset += len(target_button_text)
+
+        if not target_button_texts:
+            self.log("目标序列为空", level="WARNING")
+            return False
+        if len(set(target_button_texts)) != len(target_button_texts):
+            self.log("目标序列包含重复按钮，无法安全点击", level="WARNING")
+            return False
+
+        target_callbacks: list[tuple[str, Union[str, bytes]]] = []
+        for target_button_text in target_button_texts:
+            matching_buttons = buttons_by_text[target_button_text]
+            if len(matching_buttons) != 1:
+                self.log("目标按钮在键盘中不唯一，无法安全点击", level="WARNING")
+                return False
+            target_button = matching_buttons[0]
+            if not target_button.callback_data:
+                self.log("目标按钮没有 callback_data，无法点击", level="WARNING")
+                return False
+            target_callbacks.append((target_button.text, target_button.callback_data))
+
+        if right_to_left:
+            target_callbacks.reverse()
+
+        for index, (button_text, callback_data) in enumerate(target_callbacks):
+            self.log(f"点击按钮: {button_text}")
+            clicked = await self.request_callback_answer(
+                self.app,
+                message.chat.id,
+                message.id,
+                callback_data,
+            )
+            if clicked is False:
+                return False
+            if index < len(target_callbacks) - 1 and action.click_interval > 0:
+                await asyncio.sleep(action.click_interval)
+        return True
+
     async def _reply_by_calculation_problem(
         self, action: ReplyByCalculationProblemAction, message
     ):
@@ -1323,6 +1434,8 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 ok = False
                 if isinstance(action, ClickKeyboardByTextAction):
                     ok = await self._click_keyboard_by_text(action, message)
+                elif isinstance(action, ClickKeyboardBySequenceAction):
+                    ok = await self._click_keyboard_by_sequence(action, message)
                 elif isinstance(action, ReplyByCalculationProblemAction):
                     ok = await self._reply_by_calculation_problem(action, message)
                 elif isinstance(action, ChooseOptionByImageAction):
@@ -1343,7 +1456,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         message_id: int,
         callback_data: Union[str, bytes],
         **kwargs,
-    ):
+    ) -> bool:
         try:
             await self._call_telegram_api(
                 "messages.GetBotCallbackAnswer",
@@ -1355,8 +1468,10 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 ),
             )
             self.log("点击完成")
+            return True
         except (errors.BadRequest, TimeoutError) as e:
             self.log(e, level="ERROR")
+            return False
 
     async def schedule_messages(
         self,

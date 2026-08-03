@@ -6,6 +6,7 @@
 
 - Daily scheduled check-ins with random time deviation
 - Click keyboard buttons based on configured text
+- Click keyboard buttons in the direction and target order given by the prompt (no LLM required)
 - Use AI for image recognition and click the matching keyboard button
 - Monitor personal, group, and channel messages, then forward or auto-reply
 - Execute action flows based on configuration
@@ -222,6 +223,7 @@ Check-in 1
   3: Click a keyboard button based on text
   4: Select an option based on an image
   5: Reply to a math question
+  6: Click keyboard buttons in the prompted sequence
 
 Action 1:
 1. Enter the number of the action: 1
@@ -265,6 +267,28 @@ Continue configuring check-ins? (y/N): n
 Daily check-in time (time or crontab expression, such as '06:00:00' or '0 6 * * *'):
 Random time deviation in seconds (default is 0): 300
 ```
+
+#### Click Keyboard Buttons in the Prompted Sequence
+
+The `CLICK_KEYBOARD_BY_SEQUENCE` action (`action: 6`) dynamically recognizes
+the Chinese direction markers “从左往右” (left to right) or “从右往左” (right
+to left), reads the target sequence after “依次点击：” (click in order), and
+continuously clicks the matching InlineKeyboard buttons in the requested order.
+It parses the message text and buttons directly and does not use an LLM.
+
+Use the following action configuration in the check-in task's `config.json`:
+
+```json
+{
+  "action": 6,
+  "click_interval": 0.3
+}
+```
+
+`click_interval` is the delay in seconds between consecutive clicks. If the
+direction is unknown or conflicting, or if a target/button is missing,
+duplicated, or ambiguous, the program refuses to click to avoid submitting the
+captcha in the wrong order.
 
 ### Configure and Run Monitoring
 

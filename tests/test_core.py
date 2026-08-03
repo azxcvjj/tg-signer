@@ -11,6 +11,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from tg_signer.config import (
     ChooseOptionByImageAction,
+    ClickKeyboardBySequenceAction,
     ClickKeyboardByTextAction,
     ReplyByCalculationProblemAction,
     SendTextAction,
@@ -32,7 +33,7 @@ class TestBaseUserWorker:
 
         assert worker.task_name == "my_task"
         assert worker.context == {}
-        assert worker.app.key.endswith("/acct")
+        assert pathlib.Path(worker.app.key).name == "acct"
 
 
 def collect_outputs(monkeypatch, core):
@@ -865,6 +866,286 @@ async def test_wait_for_skips_consumed_message_placeholders(signer_factory):
     signer._click_keyboard_by_text.assert_awaited_once_with(chat.actions[0], message)
     assert signer.context.chat_messages[route_key][99] is None
     assert signer.context.chat_messages[route_key][100] is None
+
+
+def _sequence_message(text, buttons):
+    return SimpleNamespace(
+        id=99,
+        text=text,
+        caption=None,
+        photo=None,
+        chat=SimpleNamespace(id=123),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_uses_left_to_right_order_and_interval(
+    monkeypatch,
+    signer_factory,
+):
+    from tg_signer import core
+
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(core.asyncio, "sleep", fake_sleep)
+    message = _sequence_message(
+        "请从左往右依次点击：\n😔 🎭 💝",
+        [
+            [InlineKeyboardButton("💝", callback_data="heart")],
+            [
+                InlineKeyboardButton("😔", callback_data="sad"),
+                InlineKeyboardButton("🎭", callback_data="mask"),
+            ],
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0.17),
+        message,
+    )
+
+    assert ok is True
+    assert [
+        call.args[3] for call in signer.request_callback_answer.await_args_list
+    ] == [
+        "sad",
+        "mask",
+        "heart",
+    ]
+    assert sleeps == [0.17, 0.17]
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_reverses_right_to_left_order(
+    signer_factory,
+):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        "请从右到左依次点击: A B C",
+        [
+            [
+                InlineKeyboardButton("A", callback_data="a"),
+                InlineKeyboardButton("B", callback_data="b"),
+                InlineKeyboardButton("C", callback_data="c"),
+            ]
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is True
+    assert [
+        call.args[3] for call in signer.request_callback_answer.await_args_list
+    ] == [
+        "c",
+        "b",
+        "a",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_ignores_emoji_variation_selectors(
+    signer_factory,
+):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        "请从左向右依次点击：☑️ ✔",
+        [
+            [
+                InlineKeyboardButton("☑", callback_data="box-check"),
+                InlineKeyboardButton("✔️", callback_data="check"),
+            ]
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is True
+    assert [
+        call.args[3] for call in signer.request_callback_answer.await_args_list
+    ] == [
+        "box-check",
+        "check",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_rejects_unknown_direction(signer_factory):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        "请依次点击：A B",
+        [
+            [
+                InlineKeyboardButton("A", callback_data="a"),
+                InlineKeyboardButton("B", callback_data="b"),
+            ]
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is False
+    signer.request_callback_answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_text", "button_specs"),
+    [
+        ("A B", [("A", "a")]),
+        ("A", [("A", "a-1"), ("A", "a-2")]),
+    ],
+)
+async def test_click_keyboard_by_sequence_rejects_missing_or_ambiguous_button(
+    signer_factory,
+    target_text,
+    button_specs,
+):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        f"请从左往右依次点击：{target_text}",
+        [
+            [
+                InlineKeyboardButton(text, callback_data=callback_data)
+                for text, callback_data in button_specs
+            ]
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is False
+    signer.request_callback_answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_rejects_repeated_target(signer_factory):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        "请从左往右依次点击：A A",
+        [[InlineKeyboardButton("A", callback_data="a")]],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is False
+    signer.request_callback_answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_validates_all_callbacks_before_clicking(
+    signer_factory,
+):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        "请从左往右依次点击：A B",
+        [
+            [
+                InlineKeyboardButton("A", callback_data="a"),
+                InlineKeyboardButton("B", url="https://example.com"),
+            ]
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is False
+    signer.request_callback_answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_stops_after_callback_failure(signer_factory):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(side_effect=[True, False, True])
+    message = _sequence_message(
+        "请从左往右依次点击：A B C",
+        [
+            [
+                InlineKeyboardButton("A", callback_data="a"),
+                InlineKeyboardButton("B", callback_data="b"),
+                InlineKeyboardButton("C", callback_data="c"),
+            ]
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is False
+    assert [
+        call.args[3] for call in signer.request_callback_answer.await_args_list
+    ] == [
+        "a",
+        "b",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_request_callback_answer_reports_success_and_timeout(signer_factory):
+    signer = signer_factory()
+    signer._call_telegram_api = AsyncMock(return_value=None)
+
+    ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
+
+    assert ok is True
+
+    signer._call_telegram_api = AsyncMock(side_effect=TimeoutError("timed out"))
+
+    ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
+
+    assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_wait_for_dispatches_click_keyboard_by_sequence(signer_factory):
+    signer = signer_factory()
+    signer.context = signer.ensure_ctx()
+    action = ClickKeyboardBySequenceAction(click_interval=0)
+    chat = SignChatV3(chat_id=123, actions=[action])
+    route_key = signer.get_route_key(123, None)
+    message = _sequence_message(
+        "请从左往右依次点击：A",
+        [[InlineKeyboardButton("A", callback_data="a")]],
+    )
+    signer.context.chat_messages[route_key][message.id] = message
+    signer._click_keyboard_by_sequence = AsyncMock(return_value=True)
+
+    await signer.wait_for(chat, action, timeout=0.5)
+
+    signer._click_keyboard_by_sequence.assert_awaited_once_with(action, message)
+    assert signer.context.chat_messages[route_key][message.id] is None
 
 
 @pytest.mark.asyncio
