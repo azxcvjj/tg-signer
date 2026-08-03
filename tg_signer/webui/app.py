@@ -6,6 +6,15 @@ from typing import Callable, Dict
 from nicegui import app, ui
 from pydantic import TypeAdapter
 
+from tg_signer.sign_notifications import (
+    BOT_TOKEN_ENV,
+    CHAT_ID_ENV,
+    SignNotificationSettings,
+    SignNotificationSettingsStore,
+    TelegramBotNotifier,
+)
+from tg_signer.sign_record_store import SignRecordStore
+from tg_signer.utils import get_now
 from tg_signer.webui.data import (
     CONFIG_META,
     DEFAULT_LOG_FILE,
@@ -297,6 +306,159 @@ class SignerBlock(BaseConfigBlock):
             initial_name=initial_name,
         )
         wizard.open()
+
+
+class TodayOverviewBlock:
+    def __init__(self) -> None:
+        with ui.card().classes("w-full shadow-md"):
+            with ui.row().classes("items-center justify-between w-full"):
+                ui.label("今日签到概览").classes("text-lg font-semibold")
+                ui.button("刷新", icon="refresh", on_click=self.refresh).props(
+                    "outline"
+                )
+            self.summary = ui.label("").classes("text-base")
+            self.table = (
+                ui.table(
+                    columns=[
+                        {"name": "account", "label": "账号", "field": "account"},
+                        {"name": "task", "label": "任务", "field": "task"},
+                        {"name": "status", "label": "状态", "field": "status"},
+                        {"name": "reason", "label": "结果/原因", "field": "reason"},
+                        {"name": "time", "label": "执行时间", "field": "time"},
+                    ],
+                    rows=[],
+                )
+                .classes("w-full")
+                .props("flat dense")
+            )
+
+        with ui.card().classes("w-full shadow-md"):
+            ui.label("签到确认与通知").classes("text-lg font-semibold")
+            ui.label(
+                "成功关键词每行一个，所有签到任务共用。Bot Token 和 Chat ID 从环境变量读取。 "
+            ).classes("text-sm text-gray-500")
+            self.keywords = ui.textarea(label="成功关键词").classes("w-full")
+            with ui.row().classes("items-end w-full gap-4 flex-wrap"):
+                self.confirmation_timeout = ui.number(
+                    label="成功确认等待（秒）", min=0, step=1
+                ).classes("w-48")
+                self.daily_summary_enabled = ui.switch("每日汇总")
+                self.daily_summary_time = ui.input(
+                    label="每日汇总时间", placeholder="08:00"
+                ).classes("w-40")
+                self.immediate_failure_alert = ui.switch("失败立即告警")
+            self.bot_status = ui.label("").classes("text-sm text-gray-500")
+            with ui.row().classes("gap-2"):
+                ui.button("保存通知设置", icon="save", on_click=self.save_settings)
+                ui.button(
+                    "发送测试通知",
+                    icon="send",
+                    on_click=self.send_test_notification,
+                ).props("outline")
+        self.load_settings()
+        self.refresh()
+        ui.timer(10.0, self.refresh)
+
+    def load_settings(self) -> None:
+        settings = SignNotificationSettingsStore(state.workdir).load()
+        self.keywords.value = "\n".join(settings.success_keywords)
+        self.confirmation_timeout.value = settings.confirmation_timeout
+        self.daily_summary_enabled.value = settings.daily_summary_enabled
+        self.daily_summary_time.value = settings.daily_summary_time
+        self.immediate_failure_alert.value = settings.immediate_failure_alert
+        for control in (
+            self.keywords,
+            self.confirmation_timeout,
+            self.daily_summary_enabled,
+            self.daily_summary_time,
+            self.immediate_failure_alert,
+        ):
+            control.update()
+        notifier = TelegramBotNotifier()
+        if notifier.configured:
+            self.bot_status.text = "TG Bot 通知已配置"
+            self.bot_status.classes(replace="text-sm text-positive")
+        else:
+            self.bot_status.text = (
+                f"TG Bot 通知未配置，请设置 {BOT_TOKEN_ENV} 和 {CHAT_ID_ENV}"
+            )
+            self.bot_status.classes(replace="text-sm text-warning")
+        self.bot_status.update()
+
+    def save_settings(self) -> None:
+        try:
+            settings = SignNotificationSettings(
+                success_keywords=(self.keywords.value or "").splitlines(),
+                confirmation_timeout=float(self.confirmation_timeout.value or 0),
+                daily_summary_enabled=bool(self.daily_summary_enabled.value),
+                daily_summary_time=str(self.daily_summary_time.value or "").strip(),
+                immediate_failure_alert=bool(self.immediate_failure_alert.value),
+            )
+            SignNotificationSettingsStore(state.workdir).save(settings)
+            ui.notify("签到确认与通知设置已保存", type="positive")
+        except Exception as exc:
+            notify_error(exc)
+
+    async def send_test_notification(self) -> None:
+        notifier = TelegramBotNotifier()
+        if not notifier.configured:
+            ui.notify("请先配置 TG Bot Token 和 Chat ID", type="warning")
+            return
+        if await task_manager.send_test_notification():
+            ui.notify("测试通知发送成功", type="positive")
+        else:
+            ui.notify("测试通知发送失败，请查看日志", type="negative")
+
+    def refresh(self) -> None:
+        run_date = str(get_now().date())
+        results = SignRecordStore(state.workdir).list_task_results(run_date)
+        result_by_key = {(item.account, item.task_name): item for item in results}
+        expected = set(task_manager.expected_tasks(state.workdir))
+        all_keys = sorted(expected | set(result_by_key))
+        success_count = sum(
+            result_by_key.get(key) is not None
+            and result_by_key[key].status == "success"
+            for key in all_keys
+        )
+        failed_count = sum(
+            result_by_key.get(key) is not None and result_by_key[key].status == "failed"
+            for key in all_keys
+        )
+        pending_count = len(all_keys) - success_count - failed_count
+        self.summary.text = (
+            f"今日任务：{len(all_keys)}　✅ 成功：{success_count}　"
+            f"❌ 失败：{failed_count}　⏳ 未执行：{pending_count}"
+        )
+        self.summary.update()
+        rows = []
+        for account, task_name in all_keys:
+            result = result_by_key.get((account, task_name))
+            if result is None:
+                rows.append(
+                    {
+                        "account": account,
+                        "task": task_name,
+                        "status": "未执行",
+                        "reason": "-",
+                        "time": "-",
+                    }
+                )
+                continue
+            rows.append(
+                {
+                    "account": account,
+                    "task": task_name,
+                    "status": "成功" if result.status == "success" else "失败",
+                    "reason": result.matched_keyword or result.error_message or "-",
+                    "time": result.finished_at,
+                }
+            )
+        self.table.rows = rows
+        self.table.update()
+
+    def __call__(self) -> None:
+        self.load_settings()
+        self.refresh()
 
 
 class TaskRuntimeBlock:
@@ -757,7 +919,7 @@ def top_controls(on_refresh: Callable[[], None]) -> None:
             )
 
 
-def _apply_paths(
+async def _apply_paths(
     workdir_input, session_dir_input, on_refresh: Callable[[], None]
 ) -> None:
     try:
@@ -768,6 +930,7 @@ def _apply_paths(
         notify_error(exc)
         return
     on_refresh()
+    await task_manager.start_services(state.workdir)
 
 
 def _build_dashboard(container) -> None:
@@ -786,6 +949,7 @@ def _build_dashboard(container) -> None:
 
         with ui.tabs().classes("w-full") as tabs:
             tab_configs = ui.tab("配置管理")
+            tab_overview = ui.tab("今日概览")
             tab_runtime = ui.tab("任务运行")
             tab_users = ui.tab("用户信息")
             tab_records = ui.tab("签到记录")
@@ -811,6 +975,10 @@ def _build_dashboard(container) -> None:
                         )
                     with ui.tab_panel(tab_monitor):
                         refreshers.append(MonitorBlock(MONITOR_TEMPLATE))
+
+            with ui.tab_panel(tab_overview):
+                overview_block = TodayOverviewBlock()
+                refreshers.append(overview_block)
 
             with ui.tab_panel(tab_runtime):
                 ui.label(
@@ -916,6 +1084,7 @@ def _register_runtime_hooks() -> None:
 
     async def restore_tasks() -> None:
         await task_manager.restore_autostart(state.workdir)
+        await task_manager.start_services(state.workdir)
 
     app.on_startup(restore_tasks)
     app.on_shutdown(task_manager.shutdown)

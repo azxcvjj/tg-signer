@@ -1,7 +1,7 @@
 import json
 import sqlite3
 
-from tg_signer.sign_record_store import SignRecordStore
+from tg_signer.sign_record_store import DailyTaskResult, SignRecordStore
 
 
 def test_sign_record_store_upsert_and_list_groups(tmp_path):
@@ -138,3 +138,35 @@ def test_sign_record_store_skips_ambiguous_legacy_json(tmp_path):
     assert summary.migrated_files == 0
     assert summary.migrated_records == 0
     assert summary.skipped_files == [record_file]
+
+
+def test_daily_task_result_overwrites_same_account_task_and_date(tmp_path):
+    store = SignRecordStore(tmp_path / ".signer")
+    result = DailyTaskResult(
+        run_date="2026-08-03",
+        account="alice",
+        task_name="daily",
+        status="failed",
+        started_at="2026-08-03T00:03:00+08:00",
+        finished_at="2026-08-03T00:03:10+08:00",
+        error_message="未匹配成功关键词",
+    )
+
+    assert store.upsert_task_result(result)
+    assert not store.upsert_task_result(result)
+
+    result.status = "success"
+    result.matched_keyword = "签到成功"
+    result.error_message = None
+    assert store.upsert_task_result(result)
+    assert store.list_task_results("2026-08-03") == [result]
+
+
+def test_notification_delivery_is_deduplicated_by_date_and_type(tmp_path):
+    store = SignRecordStore(tmp_path / ".signer")
+
+    assert not store.notification_was_sent("2026-08-03", "daily_summary")
+    store.mark_notification_sent(
+        "2026-08-03", "daily_summary", "2026-08-03T08:00:00+08:00"
+    )
+    assert store.notification_was_sent("2026-08-03", "daily_summary")

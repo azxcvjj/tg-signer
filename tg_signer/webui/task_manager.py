@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from tg_signer.core import UserSigner, get_proxy
+from tg_signer.sign_notifications import (
+    SignNotificationSettingsStore,
+    TelegramBotNotifier,
+    format_daily_summary,
+)
+from tg_signer.sign_record_store import SignRecordStore
+from tg_signer.utils import get_now
 
 logger = logging.getLogger("tg-signer")
 
@@ -76,6 +83,8 @@ class SignerTaskManager:
         self._worker_factory = worker_factory
         self._tasks: dict[tuple[str, str, str, str], _ManagedTask] = {}
         self._lock = asyncio.Lock()
+        self._summary_task: asyncio.Task | None = None
+        self._summary_workdir: Path | None = None
 
     @staticmethod
     def _now() -> str:
@@ -281,6 +290,71 @@ class SignerTaskManager:
             json.dump(payload, fp, ensure_ascii=False, indent=2)
         os.replace(temp_path, path)
 
+    def expected_tasks(self, workdir: Path | str) -> list[tuple[str, str]]:
+        resolved_workdir = Path(workdir).expanduser().resolve()
+        specs = {item.key: item for item in self.load_autostart(resolved_workdir)}
+        for managed in self._tasks.values():
+            spec = managed.spec.normalized()
+            if spec.workdir != resolved_workdir:
+                continue
+            if managed.task and not managed.task.done():
+                specs[spec.key] = spec
+        return sorted({(item.account, item.task_name) for item in specs.values()})
+
+    async def send_test_notification(self) -> bool:
+        return await TelegramBotNotifier().send_test()
+
+    async def maybe_send_daily_summary(
+        self, workdir: Path | str, *, now: datetime | None = None
+    ) -> bool:
+        workdir = Path(workdir).expanduser().resolve()
+        settings = SignNotificationSettingsStore(workdir).load()
+        if not settings.daily_summary_enabled:
+            return False
+        now = now or get_now()
+        if now.strftime("%H:%M") < settings.daily_summary_time:
+            return False
+        run_date = str(now.date())
+        store = SignRecordStore(workdir)
+        if store.notification_was_sent(run_date, "daily_summary"):
+            return False
+        results = store.list_task_results(run_date)
+        expected = self.expected_tasks(workdir)
+        if not expected and not results:
+            return False
+        notifier = TelegramBotNotifier()
+        if not notifier.configured:
+            return False
+        text = format_daily_summary(run_date, expected, results)
+        if not await notifier.send(text):
+            logger.warning("Unable to send daily signer summary")
+            return False
+        store.mark_notification_sent(run_date, "daily_summary", now.isoformat())
+        return True
+
+    async def start_services(self, workdir: Path | str) -> None:
+        workdir = Path(workdir).expanduser().resolve()
+        if self._summary_task and not self._summary_task.done():
+            if self._summary_workdir == workdir:
+                return
+            self._summary_task.cancel()
+            await asyncio.gather(self._summary_task, return_exceptions=True)
+        self._summary_workdir = workdir
+        self._summary_task = asyncio.create_task(
+            self._summary_loop(workdir),
+            name="tg-signer-daily-summary",
+        )
+
+    async def _summary_loop(self, workdir: Path) -> None:
+        while True:
+            try:
+                await self.maybe_send_daily_summary(workdir)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unable to process daily signer summary")
+            await asyncio.sleep(60)
+
     async def restore_autostart(self, workdir: Path | str) -> list[TaskSpec]:
         restored = []
         for spec in self.load_autostart(workdir):
@@ -298,6 +372,9 @@ class SignerTaskManager:
 
     async def shutdown(self) -> None:
         tasks = []
+        if self._summary_task and not self._summary_task.done():
+            self._summary_task.cancel()
+            tasks.append(self._summary_task)
         async with self._lock:
             for managed in self._tasks.values():
                 for task in (managed.task, managed.run_once_task):

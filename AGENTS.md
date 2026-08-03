@@ -25,7 +25,7 @@ This file guides agents/developers collaborating in the `tg-signer` repository. 
   - Environment variables: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`
   - Workdir file: `<workdir>/.openai_config.json`
 - The current default model in code is `gpt-4o` (see `tg_signer/ai_tools.py`).
-- The current WebUI manages signer/monitor configs, check-in records, and signer task runtime controls; it is not an automation config editor.
+- The current WebUI manages signer/monitor configs, check-in records, signer task runtime controls, today's signer-result overview, and global signer notification settings; it is not an automation config editor.
 
 ## Key Directories
 - `tg_signer/cli/`: CLI command definitions. The main entry is in `signer.py`; automation and monitor subcommands are in `automation.py` and `monitor.py`.
@@ -99,8 +99,9 @@ This file guides agents/developers collaborating in the `tg-signer` repository. 
 - User cache:
   - `<workdir>/users/<user_id>/me.json`
   - `<workdir>/users/<user_id>/latest_chats.json`
-- Primary check-in record database: `<workdir>/data.sqlite3`
+- Primary check-in record database, daily task results, and notification delivery state: `<workdir>/data.sqlite3`
 - Local OpenAI config: `<workdir>/.openai_config.json`
+- Global signer confirmation and notification settings: `<workdir>/signer_notification.json` (Bot credentials remain environment-only)
 - WebUI signer autostart state: `<workdir>/webui_tasks.json`
 - Compatible legacy check-in record layouts:
   - `<workdir>/signs/<task>/<user_id>/sign_record.json`

@@ -1,9 +1,15 @@
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from tg_signer.sign_notifications import (
+    SignNotificationSettings,
+    SignNotificationSettingsStore,
+)
+from tg_signer.sign_record_store import DailyTaskResult, SignRecordStore
 from tg_signer.webui.task_manager import (
     RUNTIME_STATE_FILE,
     SignerTaskManager,
@@ -202,3 +208,48 @@ async def test_start_rejects_missing_config_or_session(tmp_path):
     config_file.write_text("{}", encoding="utf-8")
     with pytest.raises(FileNotFoundError, match="Telegram Session 不存在"):
         await manager.start(missing)
+
+
+@pytest.mark.asyncio
+async def test_daily_summary_sends_once_and_includes_expected_tasks(
+    tmp_path, monkeypatch
+):
+    manager = SignerTaskManager(FakeWorkerFactory())
+    spec = make_spec(tmp_path)
+    manager.set_autostart(spec, True)
+    SignNotificationSettingsStore(spec.workdir).save(
+        SignNotificationSettings(
+            success_keywords=["签到成功"],
+            daily_summary_enabled=True,
+            daily_summary_time="08:00",
+        )
+    )
+    SignRecordStore(spec.workdir).upsert_task_result(
+        DailyTaskResult(
+            run_date="2026-08-03",
+            account="alice",
+            task_name="daily",
+            status="failed",
+            started_at="2026-08-03T00:03:00+08:00",
+            finished_at="2026-08-03T00:03:10+08:00",
+            error_message="未匹配成功关键词",
+        )
+    )
+    sent = []
+
+    class FakeNotifier:
+        configured = True
+
+        async def send(self, text):
+            sent.append(text)
+            return True
+
+    monkeypatch.setattr(
+        "tg_signer.webui.task_manager.TelegramBotNotifier", FakeNotifier
+    )
+    now = datetime(2026, 8, 3, 8, 0, tzinfo=timezone.utc)
+
+    assert await manager.maybe_send_daily_summary(spec.workdir, now=now)
+    assert not await manager.maybe_send_daily_summary(spec.workdir, now=now)
+    assert len(sent) == 1
+    assert "[alice] daily：未匹配成功关键词" in sent[0]

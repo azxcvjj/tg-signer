@@ -51,6 +51,8 @@ docker run -d --name tg-signer-webui \
   --volume $PWD:/opt/tg-signer \
   --publish 8080:8080 \
   --env TG_SIGNER_GUI_AUTHCODE=change-me \
+  --env TG_SIGNER_NOTIFY_BOT_TOKEN=123456:replace-with-your-token \
+  --env TG_SIGNER_NOTIFY_CHAT_ID=123456789 \
   ghcr.io/amchii/tg-signer:latest-webui
 ```
 
@@ -58,6 +60,8 @@ WebUI 镜像启动后，可在“任务运行”页面直接选择 Telegram 账�
 “启动”“停止”或“立即运行一次”。勾选“容器重启后自动启动”后，自动启动设置会保存到
 挂载工作目录的 `.signer/webui_tasks.json`。Session 默认从 `/opt/tg-signer`
 读取，也可设置 `TG_SIGNER_SESSION_DIR` 或在 WebUI 基础设置中修改。
+
+“今日概览”可配置全局成功关键词、确认等待时间、每日汇总和失败立即告警。TG Bot 通知需要同时设置 `TG_SIGNER_NOTIFY_BOT_TOKEN` 与 `TG_SIGNER_NOTIFY_CHAT_ID`；Chat ID 是接收通知的会话 ID（私聊通常为个人 ID，群组则为群组 Chat ID）。Bot Token 仅从环境变量读取。通知请求会复用 `TG_PROXY`，因此 SOCKS 代理支持已包含在镜像依赖中。
 
 ## 使用Dockerfile
 

@@ -50,6 +50,16 @@ directory. The Docker image defaults to the current `/opt/tg-signer` directory.
 You can change it under **Basic Settings** or set `TG_SIGNER_SESSION_DIR`.
 The autostart list is stored in `<workdir>/webui_tasks.json`; it contains task
 and account names and paths, but no login credentials.
+The **Today Overview** page groups results by date, Telegram account, and task. A manual rerun overwrites that task's result for the same day. Confirmation only examines messages received or edited during the current run, excluding preloaded history. A task succeeds when any new message contains one of the global success keywords; action errors, timeouts, and missing keyword matches are failures. Configure keywords and the confirmation timeout under **Check-in Confirmation and Notifications**. Non-secret settings are stored in `<workdir>/signer_notification.json`.
+
+Telegram Bot API notifications are integrated and reuse `TG_PROXY`. Set both environment variables to enable the test button, one daily summary, and optional immediate failure alerts:
+
+```sh
+TG_SIGNER_NOTIFY_BOT_TOKEN=123456:replace-with-your-token
+TG_SIGNER_NOTIFY_CHAT_ID=123456789
+```
+
+`TG_SIGNER_NOTIFY_CHAT_ID` is the destination chat ID: for a direct message it is normally your user ID; for a group, use the group chat ID. The bot must be able to send messages there. The token is only read from the environment and is never persisted or logged. The daily-summary scheduler runs in the WebUI process and catches up after a restart if today's summary was not sent. Notification delivery retries twice and never changes the check-in result.
 
 ### Docker
 
@@ -526,7 +536,8 @@ run `tree .signer`, you will see:
 ```text
 .signer
 ├── .openai_config.json  # Optional LLM configuration
-├── data.sqlite3  # SQLite check-in record database
+├── data.sqlite3  # SQLite check-in records, daily results, and notification deduplication
+├── signer_notification.json  # Confirmation/notification settings (no bot token)
 ├── webui_tasks.json  # Signer tasks restored by the WebUI
 ├── monitors  # Monitor tasks
 │   ├── my_monitor  # Monitor task name

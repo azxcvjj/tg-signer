@@ -2,7 +2,9 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Literal, Optional
+
+TaskResultStatus = Literal["success", "failed"]
 
 
 @dataclass
@@ -23,6 +25,18 @@ class RecentSignRecord:
 
 
 @dataclass
+class DailyTaskResult:
+    run_date: str
+    account: str
+    task_name: str
+    status: TaskResultStatus
+    started_at: str
+    finished_at: str
+    matched_keyword: str | None = None
+    error_message: str | None = None
+
+
+@dataclass
 class MigrationSummary:
     migrated_files: int = 0
     migrated_records: int = 0
@@ -32,7 +46,7 @@ class MigrationSummary:
 
 class SignRecordStore:
     DB_FILENAME = "data.sqlite3"
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, workdir: str | Path):
         self.workdir = Path(workdir)
@@ -43,8 +57,10 @@ class SignRecordStore:
         return self.workdir / self.DB_FILENAME
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA journal_mode = WAL")
         self._ensure_schema(conn)
         return conn
 
@@ -58,6 +74,7 @@ class SignRecordStore:
         # rewriting the bootstrap logic.
         migrations = {
             1: self._migrate_to_v1,
+            2: self._migrate_to_v2,
         }
         for target_version in range(version + 1, self.SCHEMA_VERSION + 1):
             migration = migrations.get(target_version)
@@ -93,6 +110,36 @@ class SignRecordStore:
 
             CREATE INDEX IF NOT EXISTS idx_sign_records_task_user_date
             ON sign_records(task_name, user_id, sign_date);
+            """
+        )
+
+    @staticmethod
+    def _migrate_to_v2(conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS daily_task_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_date TEXT NOT NULL,
+                account TEXT NOT NULL,
+                task_name TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('success', 'failed')),
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL,
+                matched_keyword TEXT,
+                error_message TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(run_date, account, task_name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_daily_task_results_date
+            ON daily_task_results(run_date, account, task_name);
+
+            CREATE TABLE IF NOT EXISTS notification_deliveries (
+                delivery_date TEXT NOT NULL,
+                delivery_type TEXT NOT NULL,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY(delivery_date, delivery_type)
+            );
             """
         )
 
@@ -244,6 +291,103 @@ class SignRecordStore:
             )
             for row in rows
         ]
+
+    def upsert_task_result(self, result: DailyTaskResult) -> bool:
+        """Save the latest daily result and report whether the outcome changed."""
+        with self._connect() as conn:
+            previous = conn.execute(
+                """
+                SELECT status, matched_keyword, error_message
+                FROM daily_task_results
+                WHERE run_date = ? AND account = ? AND task_name = ?
+                """,
+                (result.run_date, result.account, result.task_name),
+            ).fetchone()
+            changed = previous is None or (
+                previous["status"],
+                previous["matched_keyword"],
+                previous["error_message"],
+            ) != (result.status, result.matched_keyword, result.error_message)
+            conn.execute(
+                """
+                INSERT INTO daily_task_results (
+                    run_date, account, task_name, status, started_at,
+                    finished_at, matched_keyword, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_date, account, task_name) DO UPDATE SET
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    finished_at = excluded.finished_at,
+                    matched_keyword = excluded.matched_keyword,
+                    error_message = excluded.error_message,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    result.run_date,
+                    result.account,
+                    result.task_name,
+                    result.status,
+                    result.started_at,
+                    result.finished_at,
+                    result.matched_keyword,
+                    result.error_message,
+                ),
+            )
+            conn.commit()
+        return changed
+
+    def list_task_results(self, run_date: str) -> list[DailyTaskResult]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_date, account, task_name, status, started_at,
+                       finished_at, matched_keyword, error_message
+                FROM daily_task_results
+                WHERE run_date = ?
+                ORDER BY account ASC, task_name ASC
+                """,
+                (run_date,),
+            ).fetchall()
+        return [
+            DailyTaskResult(
+                run_date=row["run_date"],
+                account=row["account"],
+                task_name=row["task_name"],
+                status=row["status"],
+                started_at=row["started_at"],
+                finished_at=row["finished_at"],
+                matched_keyword=row["matched_keyword"],
+                error_message=row["error_message"],
+            )
+            for row in rows
+        ]
+
+    def notification_was_sent(self, delivery_date: str, delivery_type: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM notification_deliveries
+                WHERE delivery_date = ? AND delivery_type = ?
+                """,
+                (delivery_date, delivery_type),
+            ).fetchone()
+        return row is not None
+
+    def mark_notification_sent(
+        self, delivery_date: str, delivery_type: str, sent_at: str
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO notification_deliveries (
+                    delivery_date, delivery_type, sent_at
+                ) VALUES (?, ?, ?)
+                ON CONFLICT(delivery_date, delivery_type) DO UPDATE SET
+                    sent_at = excluded.sent_at
+                """,
+                (delivery_date, delivery_type, sent_at),
+            )
+            conn.commit()
 
     @staticmethod
     def load_json_records(path: str | Path) -> dict[str, str]:

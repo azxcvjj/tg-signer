@@ -66,7 +66,11 @@ from tg_signer.config import (
 from ._kurigram import SafeGetForumTopics
 from .ai_tools import AITools, OpenAIConfigManager
 from .notification.server_chan import sc_send
-from .sign_record_store import SignRecordStore
+from .sign_notifications import (
+    SignNotificationSettingsStore,
+    TelegramBotNotifier,
+)
+from .sign_record_store import DailyTaskResult, SignRecordStore
 from .utils import UserInput, get_now, print_to_user
 from .utils import get_timezone as _get_timezone
 
@@ -757,6 +761,16 @@ class UserSignerWorkerContext(BaseModel):
         ],
     ]  # 收到的消息，key为(chat id, message_thread_id)
     waiting_message: Optional[Message]  # 正在处理的消息
+    live_messages: defaultdict[
+        RouteKey,
+        Annotated[dict[int, Message], Field(default_factory=dict)],
+    ]
+
+
+class ChatExecutionResult(BaseModel):
+    success: bool
+    matched_keyword: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 class UserSigner(BaseUserWorker[SignConfigV3]):
@@ -773,6 +787,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             resolved_route_keys={},
             chat_messages=defaultdict(dict),
             waiting_message=None,
+            live_messages=defaultdict(dict),
         )
 
     @property
@@ -1004,18 +1019,48 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
     async def sign_a_chat(
         self,
         chat: SignChatV3,
-    ):
+        *,
+        success_keywords: list[str] | None = None,
+        confirmation_timeout: float | None = None,
+    ) -> ChatExecutionResult:
+        if success_keywords is None:
+            success_keywords = getattr(self, "_success_keywords", None)
+        if confirmation_timeout is None:
+            confirmation_timeout = getattr(self, "_confirmation_timeout", 10)
         self.log(f"开始执行: \n{chat}")
+        route_key = self.get_runtime_route_key(chat)
+        self.context.live_messages[route_key].clear()
         if chat.actions and not isinstance(
             chat.actions[0], (SendTextAction, SendDiceAction)
         ):
             await self.preload_recent_messages(chat)
         for action in chat.actions:
             self.log(f"等待处理动作: {action}")
-            await self.wait_for(chat, action)
+            action_ok = await self.wait_for(chat, action)
+            if action_ok is False:
+                self.context.waiting_message = None
+                return ChatExecutionResult(
+                    success=False,
+                    error_message=f"动作超时或执行失败：{action.action.desc}",
+                )
             self.log(f"处理完成: {action}")
             self.context.waiting_message = None
             await asyncio.sleep(chat.action_interval)
+
+        if success_keywords is None:
+            return ChatExecutionResult(success=True)
+        matched_keyword = await self.wait_for_success_keyword(
+            chat, success_keywords, confirmation_timeout
+        )
+        if matched_keyword:
+            return ChatExecutionResult(
+                success=True,
+                matched_keyword=matched_keyword,
+            )
+        return ChatExecutionResult(
+            success=False,
+            error_message="未匹配成功关键词",
+        )
 
     async def preload_recent_messages(self, chat: SignChatV3) -> None:
         """Load recent Telegram messages for a task that starts with a reply action."""
@@ -1039,6 +1084,25 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         for message in messages:
             self.context.chat_messages[route_key][message.id] = message
         self.log(f"已载入最近 {len(messages)} 条消息")
+
+    async def wait_for_success_keyword(
+        self,
+        chat: SignChatV3,
+        keywords: list[str],
+        timeout: float,
+    ) -> str | None:
+        route_key = self.get_runtime_route_key(chat)
+        deadline = time.perf_counter() + max(float(timeout), 0)
+        while True:
+            for message in self.context.live_messages.get(route_key, {}).values():
+                text = _get_message_text(message)
+                for keyword in keywords:
+                    if keyword in text:
+                        self.log(f"匹配签到成功关键词: {keyword}")
+                        return keyword
+            if time.perf_counter() >= deadline:
+                return None
+            await asyncio.sleep(0.3)
 
     async def run(
         self, num_of_dialogs=20, only_once: bool = False, force_rerun: bool = False
@@ -1073,21 +1137,71 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         chat_ids = [c.chat_id for c in config.chats]
 
         async def sign_once():
+            started_at = get_now()
+            settings = SignNotificationSettingsStore(self.workdir).load()
+            self._success_keywords = settings.success_keywords
+            self._confirmation_timeout = settings.confirmation_timeout
+            outcomes: list[ChatExecutionResult] = []
             for chat in config.chats:
                 route_key = None
                 try:
                     route_key = await self.resolve_chat_route_key(chat)
                     self.context.sign_chats[route_key].append(chat)
-                    await self.sign_a_chat(chat)
-                except errors.RPCError as _e:
-                    self.log(f"签到失败: {_e} \nchat: \n{chat}")
-                    logger.warning(_e, exc_info=True)
-                    continue
-
+                    outcome = await self.sign_a_chat(chat)
+                    if outcome is None:
+                        outcome = ChatExecutionResult(success=True)
+                except Exception as exc:
+                    message = str(exc) or exc.__class__.__name__
+                    self.log(f"签到失败: {message} \nchat: \n{chat}", level="ERROR")
+                    logger.warning(exc, exc_info=True)
+                    outcome = ChatExecutionResult(
+                        success=False,
+                        error_message=message,
+                    )
+                outcomes.append(outcome)
                 if route_key is not None:
                     self.context.chat_messages[route_key].clear()
+                    self.context.live_messages[route_key].clear()
                 await asyncio.sleep(config.sign_interval)
-            self.persist_sign_record(sign_record, str(now.date()), now.isoformat())
+
+            finished_at = get_now()
+            succeeded = bool(outcomes) and all(item.success for item in outcomes)
+            matched_keyword = next(
+                (item.matched_keyword for item in outcomes if item.matched_keyword),
+                None,
+            )
+            error_message = next(
+                (item.error_message for item in outcomes if not item.success),
+                None,
+            )
+            if not outcomes:
+                error_message = "没有配置签到聊天"
+            result = DailyTaskResult(
+                run_date=str(started_at.date()),
+                account=self._account,
+                task_name=self.task_name,
+                status="success" if succeeded else "failed",
+                started_at=started_at.isoformat(),
+                finished_at=finished_at.isoformat(),
+                matched_keyword=matched_keyword,
+                error_message=error_message,
+            )
+            changed = self.sign_record_store.upsert_task_result(result)
+            self.persist_sign_record(
+                sign_record,
+                result.run_date,
+                started_at.isoformat(),
+            )
+            if (
+                result.status == "failed"
+                and changed
+                and settings.immediate_failure_alert
+            ):
+                notifier = TelegramBotNotifier()
+                if not notifier.configured:
+                    self.log("TG Bot 通知尚未配置，跳过失败告警", level="WARNING")
+                elif not await notifier.send_failure(result):
+                    self.log("TG Bot 失败告警发送失败", level="WARNING")
 
         def need_sign(last_date_str):
             if force_rerun:
@@ -1186,6 +1300,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             self.log("忽略意料之外的聊天", level="WARNING")
             return
         self.context.chat_messages[route_key][message.id] = message
+        self.context.live_messages[route_key][message.id] = message
 
     async def on_message(self, client: Client, message: Message):
         self.log(
@@ -1216,13 +1331,12 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     option_to_btn[btn.text] = btn
                     if action.text in btn.text:
                         self.log(f"点击按钮: {btn.text}")
-                        await self.request_callback_answer(
+                        return await self.request_callback_answer(
                             self.app,
                             message.chat.id,
                             message.id,
                             btn.callback_data,
                         )
-                        return True
         return False
 
     async def _click_keyboard_by_sequence(
@@ -1419,21 +1533,23 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             return True
         return False
 
-    async def wait_for(self, chat: SignChatV3, action: ActionT, timeout=10):
+    async def wait_for(self, chat: SignChatV3, action: ActionT, timeout=10) -> bool:
         if isinstance(action, SendTextAction):
-            return await self.send_message(
+            await self.send_message(
                 chat.chat_id,
                 action.text,
                 chat.delete_after,
                 message_thread_id=chat.message_thread_id,
             )
-        elif isinstance(action, SendDiceAction):
-            return await self.send_dice(
+            return True
+        if isinstance(action, SendDiceAction):
+            await self.send_dice(
                 chat.chat_id,
                 action.dice,
                 chat.delete_after,
                 message_thread_id=chat.message_thread_id,
             )
+            return True
         route_key = self.get_runtime_route_key(chat)
         self.context.waiter.add(route_key)
         start = time.perf_counter()
@@ -1444,7 +1560,6 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             if not messages_dict:
                 continue
             messages = list(messages_dict.values())
-            # 暂无新消息
             if messages[-1] == last_message:
                 continue
             last_message = messages[-1]
@@ -1463,12 +1578,12 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     ok = await self._choose_option_by_image(action, message, messages)
                 if ok:
                     self.context.waiter.sub(route_key)
-                    # 将消息ID对应value置为None，保证收到消息的编辑时消息所处的顺序
                     self.context.chat_messages[route_key][message.id] = None
-                    return None
+                    return True
                 self.log(f"忽略消息: {readable_message(message)}")
+        self.context.waiter.sub(route_key)
         self.log(f"等待超时: \nchat: \n{chat} \naction: {action}", level="WARNING")
-        return None
+        return False
 
     async def request_callback_answer(
         self,
