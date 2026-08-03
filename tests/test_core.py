@@ -1234,17 +1234,39 @@ async def test_click_keyboard_by_sequence_stops_after_callback_failure(signer_fa
 @pytest.mark.asyncio
 async def test_request_callback_answer_reports_success_and_timeout(signer_factory):
     signer = signer_factory()
-    signer._call_telegram_api = AsyncMock(return_value=None)
+    signer._call_telegram_api = AsyncMock(
+        return_value=SimpleNamespace(message="您今天已经签到过了。", alert=True)
+    )
 
     ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
 
     assert ok is True
+    assert signer.context.callback_answers == ["您今天已经签到过了。"]
+
+    chat = SignChatV3(chat_id=123, actions=[])
+    matched = await signer.wait_for_success_keyword(chat, ["已经签到"], timeout=0)
+    assert matched == "已经签到"
 
     signer._call_telegram_api = AsyncMock(side_effect=TimeoutError("timed out"))
 
     ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
 
     assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_sign_a_chat_clears_previous_callback_answers(signer_factory):
+    signer = signer_factory()
+    signer.context.callback_answers.append("您今天已经签到过了。")
+    chat = SignChatV3(chat_id=123, actions=[])
+
+    result = await signer.sign_a_chat(
+        chat,
+        success_keywords=["已经签到"],
+        confirmation_timeout=0,
+    )
+
+    assert result.success is False
 
 
 @pytest.mark.asyncio

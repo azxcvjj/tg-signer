@@ -765,6 +765,7 @@ class UserSignerWorkerContext(BaseModel):
         RouteKey,
         Annotated[dict[int, Message], Field(default_factory=dict)],
     ]
+    callback_answers: list[str]
 
 
 class ChatExecutionResult(BaseModel):
@@ -788,6 +789,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             chat_messages=defaultdict(dict),
             waiting_message=None,
             live_messages=defaultdict(dict),
+            callback_answers=[],
         )
 
     @property
@@ -1030,6 +1032,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         self.log(f"开始执行: \n{chat}")
         route_key = self.get_runtime_route_key(chat)
         self.context.live_messages[route_key].clear()
+        self.context.callback_answers.clear()
         if chat.actions and not isinstance(
             chat.actions[0], (SendTextAction, SendDiceAction)
         ):
@@ -1094,8 +1097,11 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         route_key = self.get_runtime_route_key(chat)
         deadline = time.perf_counter() + max(float(timeout), 0)
         while True:
-            for message in self.context.live_messages.get(route_key, {}).values():
-                text = _get_message_text(message)
+            live_texts = (
+                _get_message_text(message)
+                for message in self.context.live_messages.get(route_key, {}).values()
+            )
+            for text in (*live_texts, *self.context.callback_answers):
                 for keyword in keywords:
                     if keyword in text:
                         self.log(f"匹配签到成功关键词: {keyword}")
@@ -1162,6 +1168,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 if route_key is not None:
                     self.context.chat_messages[route_key].clear()
                     self.context.live_messages[route_key].clear()
+                    self.context.callback_answers.clear()
                 await asyncio.sleep(config.sign_interval)
 
             finished_at = get_now()
@@ -1595,7 +1602,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         **kwargs,
     ) -> bool:
         try:
-            await self._call_telegram_api(
+            answer = await self._call_telegram_api(
                 "messages.GetBotCallbackAnswer",
                 lambda: client.request_callback_answer(
                     chat_id,
@@ -1604,6 +1611,10 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     **kwargs,
                 ),
             )
+            callback_message = str(getattr(answer, "message", "") or "").strip()
+            if callback_message:
+                self.context.callback_answers.append(callback_message)
+                self.log(f"按钮弹窗: {callback_message}")
             self.log("点击完成")
             return True
         except (errors.BadRequest, TimeoutError) as e:
