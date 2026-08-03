@@ -955,6 +955,76 @@ async def test_wait_for_skips_consumed_message_placeholders(signer_factory):
     assert signer.context.chat_messages[route_key][100] is None
 
 
+@pytest.mark.asyncio
+async def test_edited_message_continues_after_callback_timeout(signer_factory):
+    signer = signer_factory()
+    signer.context = signer.ensure_ctx()
+    first_action = ClickKeyboardByTextAction(text="签到")
+    second_action = ClickKeyboardByTextAction(text="我不是机器人")
+    chat = SignChatV3(chat_id=123, actions=[first_action, second_action])
+    route_key = signer.get_route_key(123, None)
+    sender = SimpleNamespace(username="gymeowfly_bot", id=456)
+    original = SimpleNamespace(
+        id=99,
+        text=None,
+        caption="请选择功能",
+        photo=None,
+        chat=SimpleNamespace(id=123),
+        from_user=sender,
+        message_thread_id=None,
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🎯 签到", callback_data="sign")]]
+        ),
+    )
+    edited = SimpleNamespace(
+        id=99,
+        text=None,
+        caption="请先验证你不是机器人：点击下方按钮即可。",
+        photo=None,
+        chat=SimpleNamespace(id=123),
+        from_user=sender,
+        message_thread_id=None,
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✅ 我不是机器人", callback_data="verify")]]
+        ),
+    )
+    signer.context.sign_chats[route_key].append(chat)
+    signer.context.chat_messages[route_key][original.id] = original
+
+    async def timeout_after_edit(*args, **kwargs):
+        del args, kwargs
+        await signer.on_edited_message(signer.app, edited)
+        return False
+
+    signer.request_callback_answer = AsyncMock(side_effect=timeout_after_edit)
+
+    assert await signer.wait_for(chat, first_action, timeout=0.5) is True
+    assert signer.context.chat_messages[route_key][edited.id] is edited
+
+    signer.request_callback_answer = AsyncMock(return_value=True)
+
+    assert await signer.wait_for(chat, second_action, timeout=0.5) is True
+    signer.request_callback_answer.assert_awaited_once_with(
+        signer.app,
+        123,
+        99,
+        "verify",
+    )
+
+
+@pytest.mark.asyncio
+async def test_callback_timeout_without_message_edit_remains_failure(signer_factory):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=False)
+    action = ClickKeyboardByTextAction(text="签到")
+    message = _sequence_message(
+        "请选择功能",
+        [[InlineKeyboardButton("🎯 签到", callback_data="sign")]],
+    )
+
+    assert await signer._click_keyboard_by_text(action, message) is False
+
+
 def _sequence_message(text, buttons):
     return SimpleNamespace(
         id=99,

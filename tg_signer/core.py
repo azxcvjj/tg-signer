@@ -765,6 +765,10 @@ class UserSignerWorkerContext(BaseModel):
         RouteKey,
         Annotated[dict[int, Message], Field(default_factory=dict)],
     ]
+    pending_edited_messages: defaultdict[
+        RouteKey,
+        Annotated[dict[int, Message], Field(default_factory=dict)],
+    ]
     callback_answers: list[str]
 
 
@@ -789,6 +793,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             chat_messages=defaultdict(dict),
             waiting_message=None,
             live_messages=defaultdict(dict),
+            pending_edited_messages=defaultdict(dict),
             callback_answers=[],
         )
 
@@ -1032,6 +1037,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         self.log(f"开始执行: \n{chat}")
         route_key = self.get_runtime_route_key(chat)
         self.context.live_messages[route_key].clear()
+        self.context.pending_edited_messages[route_key].clear()
         self.context.callback_answers.clear()
         if chat.actions and not isinstance(
             chat.actions[0], (SendTextAction, SendDiceAction)
@@ -1168,6 +1174,7 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 if route_key is not None:
                     self.context.chat_messages[route_key].clear()
                     self.context.live_messages[route_key].clear()
+                    self.context.pending_edited_messages[route_key].clear()
                     self.context.callback_answers.clear()
                 await asyncio.sleep(config.sign_interval)
 
@@ -1319,12 +1326,20 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         self.log(
             f"收到来自「{message.from_user.username or message.from_user.id}」对消息的更新，消息: {readable_message(message)}"
         )
-        # 避免更新正在处理的消息，等待处理完成
-        while (
+        if (
             self.context.waiting_message
             and self.context.waiting_message.id == message.id
         ):
-            await asyncio.sleep(0.3)
+            message_thread_id = getattr(message, "message_thread_id", None)
+            route_key = self.get_route_key(message.chat.id, message_thread_id)
+            chats = self.context.sign_chats.get(route_key)
+            if not chats and message_thread_id is not None:
+                route_key = self.get_route_key(message.chat.id, None)
+                chats = self.context.sign_chats.get(route_key)
+            if chats:
+                self.context.pending_edited_messages[route_key][message.id] = message
+                self.context.live_messages[route_key][message.id] = message
+                return
         await self._on_message(client, message)
 
     async def _click_keyboard_by_text(
@@ -1338,12 +1353,35 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     option_to_btn[btn.text] = btn
                     if action.text in btn.text:
                         self.log(f"点击按钮: {btn.text}")
-                        return await self.request_callback_answer(
+                        clicked = await self.request_callback_answer(
                             self.app,
                             message.chat.id,
                             message.id,
                             btn.callback_data,
                         )
+                        if clicked:
+                            return True
+                        # Give an already queued edited-message handler a chance to
+                        # record that the Bot accepted the click.
+                        await asyncio.sleep(0)
+                        message_thread_id = getattr(message, "message_thread_id", None)
+                        route_key = self.get_route_key(
+                            message.chat.id, message_thread_id
+                        )
+                        if (
+                            route_key not in self.context.sign_chats
+                            and message_thread_id is not None
+                        ):
+                            route_key = self.get_route_key(message.chat.id, None)
+                        if message.id in self.context.pending_edited_messages.get(
+                            route_key, {}
+                        ):
+                            self.log(
+                                "Callback Answer 超时，但消息已更新，视为点击成功",
+                                level="WARNING",
+                            )
+                            return True
+                        return False
         return False
 
     async def _click_keyboard_by_sequence(
@@ -1586,7 +1624,11 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     ok = await self._choose_option_by_image(action, message, messages)
                 if ok:
                     self.context.waiter.sub(route_key)
-                    self.context.chat_messages[route_key][message.id] = None
+                    self.context.waiting_message = None
+                    pending_edit = self.context.pending_edited_messages[route_key].pop(
+                        message.id, None
+                    )
+                    self.context.chat_messages[route_key][message.id] = pending_edit
                     return True
                 self.log(f"忽略消息: {readable_message(message)}")
         self.context.waiter.sub(route_key)
