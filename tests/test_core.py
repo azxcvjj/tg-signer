@@ -1009,6 +1009,38 @@ async def test_click_keyboard_by_sequence_uses_left_to_right_order_and_interval(
 
 
 @pytest.mark.asyncio
+async def test_click_keyboard_by_sequence_ignores_whitespace_in_direction(
+    signer_factory,
+):
+    signer = signer_factory()
+    signer.request_callback_answer = AsyncMock(return_value=True)
+    message = _sequence_message(
+        "🤖人机验证\n请在180秒内按照下面目标序列从 左往右 依次点击：\n😀  ◼️  🤞  ✂️  🎶",
+        [
+            [
+                InlineKeyboardButton("◼️", callback_data="square"),
+                InlineKeyboardButton("✂️", callback_data="scissors"),
+                InlineKeyboardButton("😀", callback_data="smile"),
+            ],
+            [
+                InlineKeyboardButton("🤞", callback_data="fingers"),
+                InlineKeyboardButton("🎶", callback_data="music"),
+            ],
+        ],
+    )
+
+    ok = await signer._click_keyboard_by_sequence(
+        ClickKeyboardBySequenceAction(click_interval=0),
+        message,
+    )
+
+    assert ok is True
+    assert [
+        call.args[3] for call in signer.request_callback_answer.await_args_list
+    ] == ["smile", "square", "fingers", "scissors", "music"]
+
+
+@pytest.mark.asyncio
 async def test_click_keyboard_by_sequence_reverses_right_to_left_order(
     signer_factory,
 ):

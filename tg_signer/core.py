@@ -1343,11 +1343,12 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         self, action: ClickKeyboardBySequenceAction, message: Message
     ) -> bool:
         text = _get_message_text(message)
+        direction_text = re.sub(r"\s+", "", text)
         left_to_right = any(
-            marker in text for marker in ("从左往右", "从左向右", "从左到右")
+            marker in direction_text for marker in ("从左往右", "从左向右", "从左到右")
         )
         right_to_left = any(
-            marker in text for marker in ("从右往左", "从右向左", "从右到左")
+            marker in direction_text for marker in ("从右往左", "从右向左", "从右到左")
         )
         if left_to_right == right_to_left:
             self.log("未识别到唯一的按钮点击方向", level="WARNING")
