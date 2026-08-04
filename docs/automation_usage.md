@@ -115,6 +115,7 @@ tg-signer automation run my_auto
 ### 5.2 常用内置 Handler
 - `send_text`: 发文本
 - `reply_text`: 回复指定消息
+- `click_inline_button`: 按文字匹配并点击唯一的 InlineKeyboard Callback 按钮
 - `extract_regex`: 从文本提取变量
 - `random_pick`: 从候选池随机挑选
 - `delay`: 延迟执行
@@ -208,6 +209,49 @@ tg-signer automation run my_auto
   ]
 }
 ```
+
+### 6.4 监控消息并点击领取按钮
+
+适用于点击一次 InlineKeyboard Callback 按钮即可完成的领取场景。请同时限制
+`chat_id` 和 `from_user_ids`，避免误点其他来源的同名按钮。
+
+```json
+{
+  "rules": [
+    {
+      "id": "claim_red_packet",
+      "enabled": true,
+      "triggers": [
+        {
+          "type": "message",
+          "params": {
+            "chat_id": -1001234567890,
+            "from_user_ids": [123456789]
+          }
+        }
+      ],
+      "filters": {
+        "text_rule": "all"
+      },
+      "handlers": [
+        {
+          "handler": "click_inline_button",
+          "params": {
+            "text": "好運連連",
+            "match": "contains",
+            "store_var": "claim_result"
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+`match` 支持 `exact`、`contains`、`regex`。只允许唯一按钮匹配；没有匹配、
+匹配到多个按钮或按钮属于 URL/WebApp 类型时都会停止，不会尝试点击。
+图片画面中的文字不是消息文本，不参与过滤；示例通过聊天和发送者限制来源，
+再由 handler 检查实际按钮文字。
 
 ## 7. Python 插件扩展 handler
 在 `<workdir>/handlers/custom.py`：

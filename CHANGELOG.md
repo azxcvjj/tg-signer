@@ -3,6 +3,7 @@
 ## 版本变动日志
 
 ### 未发布
+- Automation 新增 `click_inline_button` handler，可监控消息并按文字安全点击唯一的 Callback 按钮
 - 修复 Bot 已更新原消息但未返回 Callback Answer 时，后续按钮动作无法继续的问题
 - 签到成功判定支持 Telegram Callback Answer 弹窗文本，例如“您今天已经签到过了”
 - GHCR 的 CLI 与 WebUI 镜像改为仅构建 `linux/amd64`，不再构建 ARM64

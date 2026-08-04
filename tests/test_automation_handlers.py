@@ -1,12 +1,15 @@
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from tg_signer.automation.handlers import (
     ai_reply,
     blacklist_filter,
+    click_inline_button,
     extract_regex,
     load_plugins,
     random_pick,
@@ -21,6 +24,7 @@ class DummyWorker:
     def __init__(self):
         self.sent = []
         self.ai_tools = DummyAITools()
+        self.api_calls = []
 
     async def send_message(
         self, chat_id, text, delete_after=None, reply_to_message_id=None
@@ -29,6 +33,10 @@ class DummyWorker:
 
     def get_ai_tools(self):
         return self.ai_tools
+
+    async def _call_telegram_api(self, method_name, request):
+        self.api_calls.append(method_name)
+        return await request()
 
 
 class DummyAITools:
@@ -74,6 +82,97 @@ async def test_extract_regex_sets_var(tmp_path):
 
     await extract_regex(event, ctx, {"pattern": r"cooldown (\d+)", "var": "x"})
     assert ctx.vars["x"] == "42"
+
+
+@pytest.mark.asyncio
+async def test_click_inline_button_clicks_unique_callback_and_stores_answer(tmp_path):
+    state = RuleStateStore(tmp_path / "state.json", logging.getLogger("test"))
+    worker = DummyWorker()
+    client = SimpleNamespace(
+        request_callback_answer=AsyncMock(
+            return_value=SimpleNamespace(message="领取成功")
+        )
+    )
+    message = SimpleNamespace(
+        id=99,
+        chat=SimpleNamespace(id=-100123),
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("☝🏻 好運連連", callback_data="claim")]]
+        ),
+    )
+    event = Event(
+        type="message",
+        chat_id=-100123,
+        message=message,
+        now=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        trigger_id="t1",
+        rule_id="r1",
+    )
+    ctx = AutomationContext(
+        vars={},
+        state=state,
+        client=client,
+        logger=logging.getLogger("test"),
+        worker=worker,
+        workdir=tmp_path,
+    )
+
+    result = await click_inline_button(
+        event,
+        ctx,
+        {"text": "好運連連", "match": "contains", "store_var": "result"},
+    )
+
+    assert result == "continue"
+    assert worker.api_calls == ["messages.GetBotCallbackAnswer"]
+    client.request_callback_answer.assert_awaited_once_with(
+        -100123,
+        99,
+        callback_data="claim",
+    )
+    assert ctx.vars["result"] == "领取成功"
+
+
+@pytest.mark.asyncio
+async def test_click_inline_button_rejects_ambiguous_matches(tmp_path):
+    state = RuleStateStore(tmp_path / "state.json", logging.getLogger("test"))
+    worker = DummyWorker()
+    client = SimpleNamespace(request_callback_answer=AsyncMock())
+    message = SimpleNamespace(
+        id=99,
+        chat=SimpleNamespace(id=-100123),
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("领取红包", callback_data="claim-1")],
+                [InlineKeyboardButton("再次领取红包", callback_data="claim-2")],
+            ]
+        ),
+    )
+    event = Event(
+        type="message",
+        chat_id=-100123,
+        message=message,
+        now=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        trigger_id="t1",
+        rule_id="r1",
+    )
+    ctx = AutomationContext(
+        vars={},
+        state=state,
+        client=client,
+        logger=logging.getLogger("test"),
+        worker=worker,
+        workdir=tmp_path,
+    )
+
+    result = await click_inline_button(
+        event,
+        ctx,
+        {"text": "领取红包", "match": "contains"},
+    )
+
+    assert result == "stop"
+    client.request_callback_answer.assert_not_awaited()
 
 
 @pytest.mark.asyncio

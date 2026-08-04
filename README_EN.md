@@ -162,6 +162,21 @@ tg-signer multi-run -a account_a -a account_b same_task  # Run 'account_a' and '
 tg-signer webgui --auth-code averycomplexcode  # Start the WebGUI
 ```
 
+### Automation Rules
+
+Use `tg-signer automation` for message, timer, and startup-triggered handler
+chains. The built-in `click_inline_button` handler can match button text and
+safely click one unique InlineKeyboard Callback button.
+
+```sh
+tg-signer automation init my_auto
+# Edit .signer/automations/my_auto/config.json
+tg-signer automation validate my_auto
+tg-signer automation run my_auto
+```
+
+See `docs/automation_usage.md` for configuration details and examples.
+
 ### Configure a Proxy (Optional)
 
 `tg-signer` does not read the system proxy. Use the `TG_PROXY` environment

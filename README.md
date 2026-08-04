@@ -157,6 +157,8 @@ tg-signer webgui --auth-code averycomplexcode  # 启动一个WebGUI
 ### 自动化规则（automation）
 
 推荐使用 `tg-signer automation` 统一管理自动化规则（覆盖 monitor 能力）。
+Automation 支持通过 `click_inline_button` 按文字匹配并安全点击唯一的
+InlineKeyboard Callback 按钮，适合监听消息后执行单步领取。
 
 ```sh
 tg-signer automation init my_auto

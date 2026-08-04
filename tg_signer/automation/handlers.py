@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterable, Literal, Optional
 
-from pyrogram.types import Message
+from pyrogram.types import InlineKeyboardMarkup, Message
 
 from tg_signer.config import HttpCallback, UDPForward
 from tg_signer.core import UserMonitor
@@ -276,6 +276,90 @@ async def reply_text(
         delete_after=delete_after,
         reply_to_message_id=reply_to_message_id,
     )
+    return "continue"
+
+
+def _match_button_text(button_text: str, target: str, mode: str, ignore_case: bool):
+    if ignore_case:
+        button_text = button_text.lower()
+        target = target.lower()
+    if mode == "exact":
+        return button_text == target
+    if mode == "contains":
+        return target in button_text
+    if mode == "regex":
+        try:
+            return re.search(target, button_text) is not None
+        except re.error:
+            return False
+    return False
+
+
+async def click_inline_button(
+    event: Event, ctx: AutomationContext, params: Dict[str, Any]
+) -> HandlerResult:
+    message = event.message
+    if message is None:
+        ctx.log("click_inline_button: 缺少message", level="WARNING")
+        return "stop"
+    target = params.get("text")
+    if not target:
+        ctx.log("click_inline_button: 缺少text", level="WARNING")
+        return "stop"
+    target = str(render_template(target, event, ctx))
+    mode = str(params.get("match") or "contains").lower()
+    if mode not in {"exact", "contains", "regex"}:
+        ctx.log(f"click_inline_button: 不支持的匹配模式 {mode}", level="WARNING")
+        return "stop"
+    ignore_case = as_bool(params.get("ignore_case", True))
+    reply_markup = getattr(message, "reply_markup", None)
+    if not isinstance(reply_markup, InlineKeyboardMarkup):
+        ctx.log("click_inline_button: 消息没有InlineKeyboard", level="DEBUG")
+        return "stop"
+
+    matched_buttons = [
+        button
+        for row in reply_markup.inline_keyboard
+        for button in row
+        if button.text and _match_button_text(button.text, target, mode, ignore_case)
+    ]
+    if len(matched_buttons) != 1:
+        ctx.log(
+            f"click_inline_button: 需要唯一匹配，实际匹配 {len(matched_buttons)} 个按钮",
+            level="WARNING",
+        )
+        return "stop"
+    button = matched_buttons[0]
+    if button.callback_data is None:
+        ctx.log(
+            f"click_inline_button: 按钮“{button.text}”不是Callback按钮",
+            level="WARNING",
+        )
+        return "stop"
+
+    chat_id = getattr(getattr(message, "chat", None), "id", None) or event.chat_id
+    if chat_id is None:
+        ctx.log("click_inline_button: 缺少chat_id", level="WARNING")
+        return "stop"
+    ctx.log(
+        f"click_inline_button: 点击按钮“{button.text}” chat_id={chat_id}",
+        level="INFO",
+    )
+    answer = await ctx.worker._call_telegram_api(
+        "messages.GetBotCallbackAnswer",
+        lambda: ctx.client.request_callback_answer(
+            chat_id,
+            message.id,
+            callback_data=button.callback_data,
+        ),
+    )
+    callback_message = str(getattr(answer, "message", "") or "").strip()
+    store_var = params.get("store_var")
+    if store_var:
+        ctx.vars[str(store_var)] = callback_message
+    if callback_message:
+        ctx.log(f"click_inline_button: 按钮弹窗: {callback_message}")
+    ctx.log(f"click_inline_button: 点击完成“{button.text}”")
     return "continue"
 
 
@@ -582,6 +666,7 @@ async def random_pick(
 def register_builtin_handlers() -> None:
     register("send_text", send_text)
     register("reply_text", reply_text)
+    register("click_inline_button", click_inline_button)
     register("extract_regex", extract_regex)
     register("ai_reply", ai_reply)
     register("blacklist_filter", blacklist_filter)
