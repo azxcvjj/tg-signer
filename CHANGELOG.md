@@ -3,6 +3,7 @@
 ## 版本变动日志
 
 ### 未发布
+- 修复 WebUI JSON 编辑器在 text 模式修改配置后，校验或保存时报 `'json'` 的问题
 - 签到后续动作超时或失败时，会先回查本次实时消息与 Callback Answer；已匹配成功关键词则按成功处理
 - WebUI 新增 Automation JSON 配置管理、校验、启动、停止和容器重启自动恢复
 - Automation 新增 `click_inline_button` handler，可监控消息并按文字安全点击唯一的 Callback 按钮

@@ -32,7 +32,7 @@ from tg_signer.webui.data import (
     save_config,
 )
 from tg_signer.webui.interactive import InteractiveSignerConfig
-from tg_signer.webui.schema_utils import clean_schema
+from tg_signer.webui.schema_utils import clean_schema, parse_json_editor_content
 from tg_signer.webui.task_manager import (
     TaskSpec,
     automation_task_manager,
@@ -226,7 +226,7 @@ class BaseConfigBlock:
             return
         try:
             entry = load_config(self.kind, target, workdir=state.workdir)
-            self.editor.properties["content"]["json"] = entry.payload
+            self.editor.properties["content"] = {"json": entry.payload}
             self.name_input.value = entry.name
             self.editor.update()
             self.name_input.update()
@@ -249,7 +249,7 @@ class BaseConfigBlock:
             save_config(
                 self.kind,
                 target,
-                self.editor.properties["content"]["json"] or "{}",
+                parse_json_editor_content(self.editor.properties["content"]) or {},
                 workdir=state.workdir,
             )
             self.refresh_options()
@@ -260,7 +260,7 @@ class BaseConfigBlock:
             notify_error(exc)
 
     def fill_template(self) -> None:
-        self.editor.properties["content"]["json"] = self.template
+        self.editor.properties["content"] = {"json": self.template}
         self.editor.update()
 
     def delete_current(self) -> None:
@@ -327,7 +327,13 @@ class SignerBlock(BaseConfigBlock):
             if self.select.value:
                 self.load_current()
 
-        initial_config = self.editor.properties["content"].get("json")
+        try:
+            initial_config = parse_json_editor_content(
+                self.editor.properties["content"]
+            )
+        except ValueError as exc:
+            notify_error(exc)
+            return
         initial_name = self.name_input.value or self.select.value or ""
 
         wizard = InteractiveSignerConfig(
@@ -717,7 +723,7 @@ class AutomationBlock(BaseConfigBlock):
 
     def validate_current(self) -> None:
         try:
-            content = self.editor.properties["content"]["json"] or {}
+            content = parse_json_editor_content(self.editor.properties["content"]) or {}
             loaded = self.cfg_cls.load(content)
             if loaded is None:
                 raise ValueError("配置校验失败")
