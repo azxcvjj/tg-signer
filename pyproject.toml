@@ -66,7 +66,11 @@ exclude = ["tests*"]
 line-length = 88
 
 [tool.ruff.lint]
-extend-select = [
+select = [
+    "E4", # pycodestyle import errors
+    "E7", # pycodestyle statement errors
+    "E9", # pycodestyle runtime errors
+    "F", # pyflakes
     "I", # isort
     "B", # flake8-bugbear
     "W", # pycodestyle

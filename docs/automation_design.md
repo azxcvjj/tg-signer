@@ -215,6 +215,7 @@ async def hello(event, ctx, params):
     await ctx.worker.send_message(event.chat_id, "hello")
     return "continue"
 
+
 HANDLERS = {"my_hello": hello}
 ```
 

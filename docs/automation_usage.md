@@ -217,6 +217,7 @@ async def echo(event, ctx, params):
     await ctx.worker.send_message(event.chat_id, params.get("text", "hello"))
     return "continue"
 
+
 HANDLERS = {"echo": echo}
 ```
 
