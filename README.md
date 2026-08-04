@@ -55,7 +55,7 @@ WebUI 会从 Session 目录读取 `<account>.session`。Docker 镜像的默认 S
 目录为当前工作目录 `/opt/tg-signer`；也可以在“基础设置”中修改，或通过
 `TG_SIGNER_SESSION_DIR` 环境变量指定。自动启动列表保存在
 `<workdir>/webui_tasks.json` 和 `<workdir>/webui_automation_tasks.json`，其中只记录任务名、账号名和路径，不保存登录凭据。
-WebUI 的“今日概览”会按“日期 + Telegram 账号 + 任务”展示成功、失败和未执行任务。同一天手动重跑会覆盖该任务当天的结果。签到完成后仅检查本次执行期间收到或编辑的消息，以及按钮返回的 Callback Answer 弹窗（不使用预加载的历史消息），只要包含任一全局成功关键词即判定成功；动作失败、超时或未匹配关键词均判定失败。成功关键词和确认等待时间可在“签到确认与通知”中配置，非敏感设置保存在 `<workdir>/signer_notification.json`。
+WebUI 的“今日概览”会按“日期 + Telegram 账号 + 任务”展示成功、失败和未执行任务。同一天手动重跑会覆盖该任务当天的结果。签到完成后仅检查本次执行期间收到或编辑的消息，以及按钮返回的 Callback Answer 弹窗（不使用预加载的历史消息），只要包含任一全局成功关键词即判定成功；后续动作失败或超时时也会先回查成功关键词，未匹配时才判定失败。成功关键词和确认等待时间可在“签到确认与通知”中配置，非敏感设置保存在 `<workdir>/signer_notification.json`。
 
 TG Bot 通知已经实际接入 Telegram Bot API，并复用 `TG_PROXY`。设置以下环境变量后，可在 WebUI 发送测试通知，并启用每天一条汇总或失败立即告警：
 

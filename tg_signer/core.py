@@ -1048,6 +1048,15 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             action_ok = await self.wait_for(chat, action)
             if action_ok is False:
                 self.context.waiting_message = None
+                if success_keywords:
+                    matched_keyword = await self.wait_for_success_keyword(
+                        chat, success_keywords, 0
+                    )
+                    if matched_keyword:
+                        return ChatExecutionResult(
+                            success=True,
+                            matched_keyword=matched_keyword,
+                        )
                 return ChatExecutionResult(
                     success=False,
                     error_message=f"动作超时或执行失败：{action.action.desc}",

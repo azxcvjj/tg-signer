@@ -76,3 +76,33 @@ async def test_sign_a_chat_marks_action_failure(signer_factory):
 
     assert not result.success
     assert "动作超时或执行失败" in result.error_message
+
+
+@pytest.mark.asyncio
+async def test_sign_a_chat_accepts_success_keyword_after_later_action_failure(
+    signer_factory,
+):
+    signer = signer_factory()
+    chat = SignChatV3(
+        chat_id=123,
+        actions=[SendTextAction(text="/sign"), SendTextAction(text="next")],
+        action_interval=0,
+    )
+    route_key = signer.get_runtime_route_key(chat)
+
+    async def fake_wait_for(_chat, action):
+        if action.text == "next":
+            signer.context.live_messages[route_key][1] = SimpleNamespace(
+                id=1, text="你今天已签到或签到机会已用完"
+            )
+            return False
+        return True
+
+    signer.wait_for = fake_wait_for
+
+    result = await signer.sign_a_chat(
+        chat, success_keywords=["已签到"], confirmation_timeout=0
+    )
+
+    assert result.success
+    assert result.matched_keyword == "已签到"

@@ -53,7 +53,7 @@ You can change it under **Basic Settings** or set `TG_SIGNER_SESSION_DIR`.
 Autostart lists are stored in `<workdir>/webui_tasks.json` and
 `<workdir>/webui_automation_tasks.json`; they contain task and account names
 and paths, but no login credentials.
-The **Today Overview** page groups results by date, Telegram account, and task. A manual rerun overwrites that task's result for the same day. Confirmation examines messages received or edited during the current run and Callback Answer popups returned by button clicks, excluding preloaded history. A task succeeds when any new message contains one of the global success keywords; action errors, timeouts, and missing keyword matches are failures. Configure keywords and the confirmation timeout under **Check-in Confirmation and Notifications**. Non-secret settings are stored in `<workdir>/signer_notification.json`.
+The **Today Overview** page groups results by date, Telegram account, and task. A manual rerun overwrites that task's result for the same day. Confirmation examines messages received or edited during the current run and Callback Answer popups returned by button clicks, excluding preloaded history. A task succeeds when any new message contains one of the global success keywords. If a later action errors or times out, the current run is checked for a success keyword before it is marked as failed. Configure keywords and the confirmation timeout under **Check-in Confirmation and Notifications**. Non-secret settings are stored in `<workdir>/signer_notification.json`.
 
 Telegram Bot API notifications are integrated and reuse `TG_PROXY`. Set both environment variables to enable the test button, one daily summary, and optional immediate failure alerts:
 
