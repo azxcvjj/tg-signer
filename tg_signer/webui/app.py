@@ -35,6 +35,7 @@ from tg_signer.webui.interactive import InteractiveSignerConfig
 from tg_signer.webui.schema_utils import clean_schema
 from tg_signer.webui.task_manager import (
     TaskSpec,
+    automation_task_manager,
     list_session_accounts,
     task_manager,
 )
@@ -74,6 +75,32 @@ MONITOR_TEMPLATE: Dict[str, object] = {
             "external_forwards": None,
             "push_via_server_chan": False,
             "server_chan_send_key": None,
+        }
+    ]
+}
+
+AUTOMATION_TEMPLATE: Dict[str, object] = {
+    "rules": [
+        {
+            "id": "click_callback_button",
+            "enabled": True,
+            "triggers": [
+                {
+                    "type": "message",
+                    "params": {
+                        "chat_id": "@channel_or_group",
+                        "from_user_ids": ["@bot_username"],
+                    },
+                }
+            ],
+            "filters": {"text_rule": "all"},
+            "handlers": [
+                {
+                    "handler": "click_inline_button",
+                    "params": {"text": "好運連連", "match": "contains"},
+                }
+            ],
+            "vars": {},
         }
     ]
 }
@@ -122,7 +149,11 @@ class BaseConfigBlock:
     ):
         self.kind = kind
         self.template = template
-        self.title = "签到配置 (signer)" if kind == "signer" else "监控配置 (monitor)"
+        self.title = {
+            "signer": "签到配置 (signer)",
+            "monitor": "监控配置 (monitor)",
+            "automation": "自动化配置 (automation)",
+        }[kind]
         self.root_dir, self.cfg_cls = CONFIG_META[kind]
         with ui.card().classes("w-full shadow-md"):
             ui.label(self.title).classes("text-lg font-semibold")
@@ -147,7 +178,7 @@ class BaseConfigBlock:
             # MonitorConfig schema causes json_editor to fail rendering due to "format": "uri" etc.
             # We need to clean the schema before passing it to the editor.
             schema = TypeAdapter(self.cfg_cls | None).json_schema()
-            if self.kind == "monitor":
+            if self.kind in {"monitor", "automation"}:
                 schema = clean_schema(schema)
 
             def on_change(e):
@@ -462,13 +493,20 @@ class TodayOverviewBlock:
 
 
 class TaskRuntimeBlock:
-    def __init__(self) -> None:
+    def __init__(self, kind: str = "signer") -> None:
+        self.kind = kind
+        self.manager = automation_task_manager if kind == "automation" else task_manager
         self.autostart_choices: dict[tuple[str, str], bool] = {}
         self.status_labels: dict[str, object] = {}
         with ui.card().classes("w-full shadow-md"):
-            ui.label("签到任务运行管理").classes("text-lg font-semibold")
+            title = (
+                "Automation 运行管理" if kind == "automation" else "签到任务运行管理"
+            )
+            ui.label(title).classes("text-lg font-semibold")
             ui.label(
-                "启动任务后会在 WebUI 容器内持续等待签到时间；停止任务会同时取消自动恢复。"
+                "启动后会在 WebUI 容器内持续监听消息和定时触发器；停止任务会同时取消自动恢复。"
+                if kind == "automation"
+                else "启动任务后会在 WebUI 容器内持续等待签到时间；停止任务会同时取消自动恢复。"
             ).classes("text-sm text-gray-500")
             with ui.row().classes("items-end w-full gap-3"):
                 self.account_select = ui.select(
@@ -556,12 +594,15 @@ class TaskRuntimeBlock:
 
         self.container.clear()
         self.status_labels.clear()
-        task_names = list_task_names("signer", state.workdir)
+        task_names = list_task_names(self.kind, state.workdir)
         with self.container:
             if not task_names:
-                ui.label("暂无签到任务，请先在配置管理中添加。").classes(
-                    "text-gray-500"
+                empty_text = (
+                    "暂无 Automation 任务，请先在配置管理中添加。"
+                    if self.kind == "automation"
+                    else "暂无签到任务，请先在配置管理中添加。"
                 )
+                ui.label(empty_text).classes("text-gray-500")
                 return
             if not self._selected_account():
                 ui.label("没有可用的 Telegram Session，暂时无法运行任务。").classes(
@@ -570,10 +611,10 @@ class TaskRuntimeBlock:
                 return
             for task_name in task_names:
                 spec = self._spec(task_name)
-                snapshot = task_manager.snapshot(spec)
+                snapshot = self.manager.snapshot(spec)
                 choice_key = (spec.account, task_name)
                 if choice_key not in self.autostart_choices:
-                    self.autostart_choices[choice_key] = task_manager.is_autostart(spec)
+                    self.autostart_choices[choice_key] = self.manager.is_autostart(spec)
                 with ui.card().classes("w-full"):
                     with ui.row().classes("items-center justify-between w-full gap-3"):
                         with ui.column().classes("gap-0"):
@@ -607,26 +648,27 @@ class TaskRuntimeBlock:
                                     name
                                 ),
                             ).props("outline")
-                            ui.button(
-                                "立即运行一次",
-                                icon="bolt",
-                                on_click=lambda _e, name=task_name: self.run_task_once(
-                                    name
-                                ),
-                            ).props("outline")
+                            if self.kind == "signer":
+                                ui.button(
+                                    "立即运行一次",
+                                    icon="bolt",
+                                    on_click=lambda _e, name=task_name: (
+                                        self.run_task_once(name)
+                                    ),
+                                ).props("outline")
 
     def _set_autostart_choice(self, task_name: str, enabled: bool) -> None:
         spec = self._spec(task_name)
         self.autostart_choices[(spec.account, task_name)] = enabled
         try:
-            task_manager.set_autostart(spec, enabled)
+            self.manager.set_autostart(spec, enabled)
         except Exception as exc:  # noqa: BLE001
             notify_error(exc)
 
     async def start_task(self, task_name: str, autostart: bool) -> None:
         try:
             spec = self._spec(task_name)
-            await task_manager.start(spec, autostart=autostart)
+            await self.manager.start(spec, autostart=autostart)
             ui.notify(f"任务 {task_name} 已启动", type="positive")
         except Exception as exc:  # noqa: BLE001
             notify_error(exc)
@@ -635,7 +677,7 @@ class TaskRuntimeBlock:
     async def stop_task(self, task_name: str) -> None:
         try:
             spec = self._spec(task_name)
-            await task_manager.stop(spec, disable_autostart=True)
+            await self.manager.stop(spec, disable_autostart=True)
             self.autostart_choices[(spec.account, task_name)] = False
             ui.notify(f"任务 {task_name} 已停止", type="positive")
         except Exception as exc:  # noqa: BLE001
@@ -654,7 +696,7 @@ class TaskRuntimeBlock:
         if not self._selected_account():
             return
         for task_name, label in self.status_labels.items():
-            snapshot = task_manager.snapshot(self._spec(task_name))
+            snapshot = self.manager.snapshot(self._spec(task_name))
             text, color = self._status_text(snapshot)
             label.text = text
             label.classes(replace=f"text-sm {color}")
@@ -664,6 +706,24 @@ class TaskRuntimeBlock:
 class MonitorBlock(BaseConfigBlock):
     def __init__(self, template: Dict[str, object]):
         super().__init__("monitor", template)
+
+
+class AutomationBlock(BaseConfigBlock):
+    def __init__(self, template: Dict[str, object]):
+        super().__init__("automation", template)
+
+    def setup_toolbar(self):
+        ui.button("校验配置", on_click=self.validate_current).props("outline")
+
+    def validate_current(self) -> None:
+        try:
+            content = self.editor.properties["content"]["json"] or {}
+            loaded = self.cfg_cls.load(content)
+            if loaded is None:
+                raise ValueError("配置校验失败")
+            ui.notify("Automation 配置校验通过", type="positive")
+        except Exception as exc:  # noqa: BLE001
+            notify_error(exc)
 
 
 def user_info_block() -> Callable[[], None]:
@@ -963,11 +1023,12 @@ def _build_dashboard(container) -> None:
         with ui.tab_panels(tabs, value=tab_configs).classes("w-full"):
             with ui.tab_panel(tab_configs):
                 ui.label(
-                    "管理 signer 和 monitor 的配置文件，支持查看、编辑和删除。"
+                    "管理 signer、monitor 和 automation 的配置文件，支持查看、编辑和删除。"
                 ).classes("text-gray-600")
                 with ui.tabs().classes("mt-2") as sub_tabs:
                     tab_signer = ui.tab("Signer")
                     tab_monitor = ui.tab("Monitor")
+                    tab_automation = ui.tab("Automation")
                 with ui.tab_panels(sub_tabs, value=tab_signer).classes("w-full"):
                     with ui.tab_panel(tab_signer):
                         refreshers.append(
@@ -975,6 +1036,8 @@ def _build_dashboard(container) -> None:
                         )
                     with ui.tab_panel(tab_monitor):
                         refreshers.append(MonitorBlock(MONITOR_TEMPLATE))
+                    with ui.tab_panel(tab_automation):
+                        refreshers.append(AutomationBlock(AUTOMATION_TEMPLATE))
 
             with ui.tab_panel(tab_overview):
                 overview_block = TodayOverviewBlock()
@@ -982,10 +1045,20 @@ def _build_dashboard(container) -> None:
 
             with ui.tab_panel(tab_runtime):
                 ui.label(
-                    "直接启动、停止或立即运行签到任务；无需再进入容器执行命令。"
+                    "直接管理签到和 Automation 任务；无需再进入容器执行命令。"
                 ).classes("text-gray-600")
-                runtime_block = TaskRuntimeBlock()
-                refreshers.append(runtime_block)
+                with ui.tabs().classes("mt-2") as runtime_tabs:
+                    runtime_signer_tab = ui.tab("Signer")
+                    runtime_automation_tab = ui.tab("Automation")
+                with ui.tab_panels(runtime_tabs, value=runtime_signer_tab).classes(
+                    "w-full"
+                ):
+                    with ui.tab_panel(runtime_signer_tab):
+                        signer_runtime_block = TaskRuntimeBlock("signer")
+                        refreshers.append(signer_runtime_block)
+                    with ui.tab_panel(runtime_automation_tab):
+                        automation_runtime_block = TaskRuntimeBlock("automation")
+                        refreshers.append(automation_runtime_block)
 
             with ui.tab_panel(tab_users):
                 ui.label("查看当前已登录账户信息 (users/*/me.json)。").classes(
@@ -1084,10 +1157,15 @@ def _register_runtime_hooks() -> None:
 
     async def restore_tasks() -> None:
         await task_manager.restore_autostart(state.workdir)
+        await automation_task_manager.restore_autostart(state.workdir)
         await task_manager.start_services(state.workdir)
 
+    async def shutdown_tasks() -> None:
+        await task_manager.shutdown()
+        await automation_task_manager.shutdown()
+
     app.on_startup(restore_tasks)
-    app.on_shutdown(task_manager.shutdown)
+    app.on_shutdown(shutdown_tasks)
     _runtime_hooks_registered = True
 
 

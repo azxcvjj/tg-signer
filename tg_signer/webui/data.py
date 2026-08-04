@@ -5,14 +5,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 
-from tg_signer.config import BaseJSONConfig, MonitorConfig, SignConfigV3
+from tg_signer.config import (
+    AutomationConfig,
+    BaseJSONConfig,
+    MonitorConfig,
+    SignConfigV3,
+)
 from tg_signer.sign_record_store import SignRecordStore
 
-ConfigKind = Literal["signer", "monitor"]
+ConfigKind = Literal["signer", "monitor", "automation"]
 
 CONFIG_META: dict[ConfigKind, Tuple[str, type[BaseJSONConfig]]] = {
     "signer": ("signs", SignConfigV3),
     "monitor": ("monitors", MonitorConfig),
+    "automation": ("automations", AutomationConfig),
 }
 
 DEFAULT_WORKDIR = Path(os.environ.get("TG_SIGNER_WORKDIR", ".signer"))

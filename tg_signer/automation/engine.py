@@ -181,23 +181,38 @@ class UserAutomation(BaseUserWorker[AutomationConfig]):
         load_plugins(self.handlers_dir, logger)
         self.log(f"已注册 handlers 数量: {len(list(list_handlers()))}", level="INFO")
 
-        self.app.add_handler(MessageHandler(self.on_message, filters.all))
-        self.app.add_handler(EditedMessageHandler(self.on_edited_message, filters.all))
-        # startup trigger 每条规则只在进程启动后执行一次。
-        startup_tasks = [
-            asyncio.create_task(self.run_startup(rule))
-            for rule in cfg.rules
-            if rule.enabled and self._has_trigger(rule, "startup")
-        ]
-        self.log(f"startup 任务数: {len(startup_tasks)}", level="DEBUG")
-        # timer trigger 统一由轮询调度循环驱动。
-        timer_task = asyncio.create_task(self.timer_loop())
-        async with self.app:
-            self.log("开始自动化运行...")
-            await idle()
-        for task in startup_tasks:
-            task.cancel()
-        timer_task.cancel()
+        message_handler = MessageHandler(self.on_message, filters.all)
+        edited_message_handler = EditedMessageHandler(
+            self.on_edited_message, filters.all
+        )
+        self.app.add_handler(message_handler)
+        self.app.add_handler(edited_message_handler)
+        startup_tasks: list[asyncio.Task] = []
+        timer_task: asyncio.Task | None = None
+        try:
+            # startup trigger 每条规则只在进程启动后执行一次。
+            startup_tasks = [
+                asyncio.create_task(self.run_startup(rule))
+                for rule in cfg.rules
+                if rule.enabled and self._has_trigger(rule, "startup")
+            ]
+            self.log(f"startup 任务数: {len(startup_tasks)}", level="DEBUG")
+            # timer trigger 统一由轮询调度循环驱动。
+            timer_task = asyncio.create_task(self.timer_loop())
+            async with self.app:
+                self.log("开始自动化运行...")
+                await idle()
+        finally:
+            tasks = [*startup_tasks]
+            if timer_task:
+                tasks.append(timer_task)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self.app.remove_handler(message_handler)
+            self.app.remove_handler(edited_message_handler)
 
     def _has_trigger(self, rule: RuleConfig, trigger_type: str) -> bool:
         return any(trigger.type == trigger_type for trigger in rule.triggers)

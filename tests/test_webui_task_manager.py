@@ -11,7 +11,9 @@ from tg_signer.sign_notifications import (
 )
 from tg_signer.sign_record_store import DailyTaskResult, SignRecordStore
 from tg_signer.webui.task_manager import (
+    AUTOMATION_RUNTIME_STATE_FILE,
     RUNTIME_STATE_FILE,
+    AutomationTaskManager,
     SignerTaskManager,
     TaskSpec,
     list_session_accounts,
@@ -72,6 +74,25 @@ def make_spec(tmp_path: Path, task_name="daily", account="alice") -> TaskSpec:
     )
 
 
+def make_automation_spec(
+    tmp_path: Path, task_name="claim", account="alice"
+) -> TaskSpec:
+    workdir = tmp_path / ".signer"
+    session_dir = tmp_path / "sessions"
+    config_file = workdir / "automations" / task_name / "config.json"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text('{"rules": []}', encoding="utf-8")
+    session_dir.mkdir()
+    (session_dir / f"{account}.session").touch()
+    return TaskSpec(
+        task_name=task_name,
+        account=account,
+        workdir=workdir,
+        session_dir=session_dir,
+        num_of_dialogs=23,
+    )
+
+
 def test_list_session_accounts(tmp_path):
     (tmp_path / "bob.session").touch()
     (tmp_path / "alice.session").touch()
@@ -100,6 +121,43 @@ async def test_start_stop_and_autostart_persistence(tmp_path):
 
     assert manager.snapshot(spec).state == "stopped"
     assert not manager.is_autostart(spec)
+
+
+@pytest.mark.asyncio
+async def test_automation_start_stop_and_autostart_persistence(tmp_path):
+    factory = FakeWorkerFactory()
+    manager = AutomationTaskManager(factory)
+    spec = make_automation_spec(tmp_path)
+
+    await manager.start(spec, autostart=True)
+    await asyncio.wait_for(factory.started.wait(), timeout=1)
+
+    assert manager.snapshot(spec).state == "running"
+    assert manager.is_autostart(spec)
+    assert (spec.workdir / AUTOMATION_RUNTIME_STATE_FILE).is_file()
+    assert not (spec.workdir / RUNTIME_STATE_FILE).is_file()
+
+    await manager.stop(spec)
+    await asyncio.wait_for(factory.cancelled.wait(), timeout=1)
+
+    assert manager.snapshot(spec).state == "stopped"
+    assert not manager.is_autostart(spec)
+
+
+@pytest.mark.asyncio
+async def test_automation_accepts_yaml_config(tmp_path):
+    factory = FakeWorkerFactory()
+    manager = AutomationTaskManager(factory)
+    spec = make_automation_spec(tmp_path)
+    json_config = spec.workdir / "automations" / spec.task_name / "config.json"
+    yaml_config = json_config.with_suffix(".yaml")
+    json_config.rename(yaml_config)
+
+    await manager.start(spec, autostart=False)
+    await asyncio.wait_for(factory.started.wait(), timeout=1)
+
+    assert manager.snapshot(spec).state == "running"
+    await manager.stop(spec)
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,7 @@ from typing import Any, Dict
 def clean_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     """
     Clean JSON schema to be compatible with nicegui's json_editor.
-    Removes 'format' keys which can cause rendering issues.
+    Removes keywords unsupported by NiceGUI's strict JSON schema validator.
     """
     if not isinstance(schema, dict):
         return schema
@@ -14,8 +14,8 @@ def clean_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
     # But safe side:
     new_schema = schema.copy()
 
-    if "format" in new_schema:
-        del new_schema["format"]
+    for unsupported_key in ("format", "discriminator"):
+        new_schema.pop(unsupported_key, None)
 
     for key, value in new_schema.items():
         if isinstance(value, dict):

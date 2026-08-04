@@ -37,19 +37,22 @@ pip install "tg-signer[gui]"
 
 ![webgui](./assets/webui.jpeg)
 
-The **Task Runtime** page in the WebUI can manage signer tasks directly:
+The **Configuration** page supports signer, monitor, and automation JSON
+configurations. The **Task Runtime** page manages signer and Automation tasks:
 
 - start a persistent scheduled task;
 - stop a task and disable its automatic restart;
 - run a task immediately, ignoring today's previous run;
 - select tasks for each Telegram account; and
 - restore enabled tasks after the container or WebUI restarts.
+- start, stop, and restore long-running Automation listeners.
 
 The WebUI discovers `<account>.session` files in the configured session
 directory. The Docker image defaults to the current `/opt/tg-signer` directory.
 You can change it under **Basic Settings** or set `TG_SIGNER_SESSION_DIR`.
-The autostart list is stored in `<workdir>/webui_tasks.json`; it contains task
-and account names and paths, but no login credentials.
+Autostart lists are stored in `<workdir>/webui_tasks.json` and
+`<workdir>/webui_automation_tasks.json`; they contain task and account names
+and paths, but no login credentials.
 The **Today Overview** page groups results by date, Telegram account, and task. A manual rerun overwrites that task's result for the same day. Confirmation examines messages received or edited during the current run and Callback Answer popups returned by button clicks, excluding preloaded history. A task succeeds when any new message contains one of the global success keywords; action errors, timeouts, and missing keyword matches are failures. Configure keywords and the confirmation timeout under **Check-in Confirmation and Notifications**. Non-secret settings are stored in `<workdir>/signer_notification.json`.
 
 Telegram Bot API notifications are integrated and reuse `TG_PROXY`. Set both environment variables to enable the test button, one daily summary, and optional immediate failure alerts:
@@ -554,6 +557,7 @@ run `tree .signer`, you will see:
 ├── data.sqlite3  # SQLite check-in records, daily results, and notification deduplication
 ├── signer_notification.json  # Confirmation/notification settings (no bot token)
 ├── webui_tasks.json  # Signer tasks restored by the WebUI
+├── webui_automation_tasks.json  # Automation tasks restored by the WebUI
 ├── monitors  # Monitor tasks
 │   ├── my_monitor  # Monitor task name
 │       └── config.json  # Monitor configuration

@@ -239,6 +239,44 @@ async def test_on_edited_message_updates_cache(tmp_path):
     assert cached[0].text == "after"
 
 
+@pytest.mark.asyncio
+async def test_run_removes_handlers_when_stopped(tmp_path, monkeypatch):
+    """WebUI 停止并重启 Automation 时不应累积重复消息 handler。"""
+    worker = make_worker(tmp_path)
+    worker.user = SimpleNamespace(id=1)
+    worker.load_config = lambda *_args, **_kwargs: AutomationConfig(rules=[])
+
+    class FakeApp:
+        def __init__(self):
+            self.added = []
+            self.removed = []
+
+        def add_handler(self, handler):
+            self.added.append(handler)
+
+        def remove_handler(self, handler):
+            self.removed.append(handler)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def fake_idle():
+        return None
+
+    from tg_signer.automation import engine
+
+    worker.app = FakeApp()
+    monkeypatch.setattr(engine, "idle", fake_idle)
+
+    await worker.run()
+
+    assert len(worker.app.added) == 2
+    assert worker.app.removed == worker.app.added
+
+
 def test_trigger_rejects_unknown_params_key():
     """强类型触发器应拒绝未定义字段，避免静默吞掉拼写错误。"""
     with pytest.raises(ValidationError):

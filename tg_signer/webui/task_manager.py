@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
+from tg_signer.automation import UserAutomation
 from tg_signer.core import UserSigner, get_proxy
 from tg_signer.sign_notifications import (
     SignNotificationSettingsStore,
@@ -19,6 +20,7 @@ from tg_signer.utils import get_now
 logger = logging.getLogger("tg-signer")
 
 RUNTIME_STATE_FILE = "webui_tasks.json"
+AUTOMATION_RUNTIME_STATE_FILE = "webui_automation_tasks.json"
 RuntimeState = Literal["stopped", "starting", "running", "stopping", "error"]
 
 
@@ -386,3 +388,45 @@ class SignerTaskManager:
 
 
 task_manager = SignerTaskManager()
+
+
+class AutomationTaskManager(SignerTaskManager):
+    def __init__(self, worker_factory: Callable[..., UserAutomation] = UserAutomation):
+        super().__init__(worker_factory)
+
+    @staticmethod
+    def _state_path(workdir: Path | str) -> Path:
+        return Path(workdir).expanduser().resolve() / AUTOMATION_RUNTIME_STATE_FILE
+
+    @staticmethod
+    def _validate(spec: TaskSpec) -> TaskSpec:
+        spec = spec.normalized()
+        if not spec.task_name:
+            raise ValueError("任务名称不能为空")
+        if not spec.account:
+            raise ValueError("账号不能为空")
+        task_dir = spec.workdir / "automations" / spec.task_name
+        config_files = [
+            task_dir / "config.json",
+            task_dir / "config.yaml",
+            task_dir / "config.yml",
+        ]
+        if not any(path.is_file() for path in config_files):
+            raise FileNotFoundError(f"Automation 配置不存在: {config_files[0]}")
+        session_file = spec.session_dir / f"{spec.account}.session"
+        if not session_file.is_file():
+            raise FileNotFoundError(f"Telegram Session 不存在: {session_file}")
+        return spec
+
+    def _make_worker(self, spec: TaskSpec) -> UserAutomation:
+        return self._worker_factory(
+            task_name=spec.task_name,
+            account=spec.account,
+            proxy=get_proxy(),
+            session_dir=str(spec.session_dir),
+            workdir=str(spec.workdir),
+            loop=asyncio.get_running_loop(),
+        )
+
+
+automation_task_manager = AutomationTaskManager()

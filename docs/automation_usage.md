@@ -39,6 +39,11 @@ tg-signer automation validate my_auto
 tg-signer automation run my_auto
 ```
 
+也可以在 WebUI 的“配置管理 → Automation”中新建、编辑和校验 JSON 配置，
+然后到“任务运行 → Automation”选择 Telegram 账号并启动、停止或开启自动启动。
+WebUI 的 Automation 自动启动状态保存在
+`<workdir>/webui_automation_tasks.json`。
+
 ## 3. 先理解配置结构（心智模型）
 一个规则长这样：
 
