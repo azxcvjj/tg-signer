@@ -251,11 +251,11 @@ async def test_run_removes_handlers_when_stopped(tmp_path, monkeypatch):
             self.added = []
             self.removed = []
 
-        def add_handler(self, handler):
-            self.added.append(handler)
+        def add_handler(self, handler, group=0):
+            self.added.append((handler, group))
 
-        def remove_handler(self, handler):
-            self.removed.append(handler)
+        def remove_handler(self, handler, group=0):
+            self.removed.append((handler, group))
 
         async def __aenter__(self):
             return self
@@ -275,6 +275,14 @@ async def test_run_removes_handlers_when_stopped(tmp_path, monkeypatch):
 
     assert len(worker.app.added) == 2
     assert worker.app.removed == worker.app.added
+    assert {group for _handler, group in worker.app.added} == {worker.handler_group}
+
+
+def test_automation_workers_use_distinct_handler_groups(tmp_path):
+    first = make_worker(tmp_path / "first")
+    second = make_worker(tmp_path / "second")
+
+    assert first.handler_group != second.handler_group
 
 
 def test_trigger_rejects_unknown_params_key():

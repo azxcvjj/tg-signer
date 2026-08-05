@@ -5,6 +5,7 @@ import os
 import pathlib
 import random
 import re
+import sqlite3
 import time
 import unicodedata
 from collections import Counter, defaultdict
@@ -176,6 +177,7 @@ _API_LAST_CALL_AT: dict[str, float] = {}
 _API_MIN_INTERVAL_SECONDS = 0.35
 _API_FLOODWAIT_PADDING_SECONDS = 0.5
 _API_MAX_FLOODWAIT_RETRIES = 2
+_CLIENT_SQLITE_LOCK_RETRY_DELAYS = (0.5, 1.0, 2.0)
 
 RouteKey = tuple[ChatId, Optional[int]]
 get_timezone = _get_timezone
@@ -195,18 +197,59 @@ class Client(SafeGetForumTopics, BaseClient):
                 in_memory=True,
             )
 
+    async def _close_storage_after_failed_start(self) -> None:
+        if self.is_connected or getattr(self.storage, "conn", None) is None:
+            return
+        try:
+            await self.storage.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("关闭启动失败的 Session 存储连接时出错: %s", exc)
+
+    async def _start_with_retry(self) -> None:
+        retry_delays = iter(_CLIENT_SQLITE_LOCK_RETRY_DELAYS)
+        while True:
+            try:
+                await self.start()
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                await self._close_storage_after_failed_start()
+                try:
+                    delay = next(retry_delays)
+                except StopIteration:
+                    raise exc
+                logger.warning(
+                    "Telegram Session 数据库被锁定，%.1f 秒后重试: %s",
+                    delay,
+                    self.key,
+                )
+                await asyncio.sleep(delay)
+
+    def _rollback_failed_enter(self) -> None:
+        _CLIENT_REFS[self.key] = 0
+        if _CLIENT_INSTANCES.get(self.key) is self:
+            _CLIENT_INSTANCES.pop(self.key, None)
+
     async def __aenter__(self):
         lock = _CLIENT_ASYNC_LOCKS.get(self.key)
         if lock is None:
             lock = asyncio.Lock()
             _CLIENT_ASYNC_LOCKS[self.key] = lock
         async with lock:
-            _CLIENT_REFS[self.key] += 1
-            if _CLIENT_REFS[self.key] == 1:
+            if _CLIENT_REFS[self.key] == 0:
                 try:
-                    await self.start()
+                    await self._start_with_retry()
                 except ConnectionError:
-                    pass
+                    if not self.is_connected:
+                        await self._close_storage_after_failed_start()
+                        self._rollback_failed_enter()
+                        raise
+                except BaseException:
+                    await self._close_storage_after_failed_start()
+                    self._rollback_failed_enter()
+                    raise
+            _CLIENT_REFS[self.key] += 1
             return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -214,13 +257,14 @@ class Client(SafeGetForumTopics, BaseClient):
         if lock is None:
             return
         async with lock:
-            _CLIENT_REFS[self.key] -= 1
+            _CLIENT_REFS[self.key] = max(_CLIENT_REFS[self.key] - 1, 0)
             if _CLIENT_REFS[self.key] == 0:
                 try:
                     await self.stop()
                 except ConnectionError:
                     pass
-                _CLIENT_INSTANCES.pop(self.key, None)
+                if _CLIENT_INSTANCES.get(self.key) is self:
+                    _CLIENT_INSTANCES.pop(self.key, None)
 
     @property
     def session_string_file(self):

@@ -43,6 +43,8 @@ tg-signer automation run my_auto
 然后到“任务运行 → Automation”选择 Telegram 账号并启动、停止或开启自动启动。
 WebUI 的 Automation 自动启动状态保存在
 `<workdir>/webui_automation_tasks.json`。
+同一个 Telegram 账号可以同时运行多个 Automation 任务；每个任务使用独立的
+Pyrogram handler group，不会因为先后启动顺序而阻塞其他任务接收消息。
 
 ## 3. 先理解配置结构（心智模型）
 一个规则长这样：

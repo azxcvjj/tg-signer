@@ -5,6 +5,7 @@ import random
 import re
 from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta
+from itertools import count
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Union
 
@@ -34,6 +35,7 @@ from .handlers import (
 from .models import AutomationContext, Event, RuleStateStore
 
 logger = logging.getLogger("tg-signer")
+_AUTOMATION_HANDLER_GROUPS = count(1000)
 
 
 class UserAutomation(BaseUserWorker[AutomationConfig]):
@@ -61,6 +63,14 @@ class UserAutomation(BaseUserWorker[AutomationConfig]):
 
     def ensure_ctx(self):
         return {}
+
+    @property
+    def handler_group(self) -> int:
+        group = getattr(self, "_handler_group", None)
+        if group is None:
+            group = next(_AUTOMATION_HANDLER_GROUPS)
+            self._handler_group = group
+        return group
 
     @property
     def state_file(self) -> Path:
@@ -185,8 +195,10 @@ class UserAutomation(BaseUserWorker[AutomationConfig]):
         edited_message_handler = EditedMessageHandler(
             self.on_edited_message, filters.all
         )
-        self.app.add_handler(message_handler)
-        self.app.add_handler(edited_message_handler)
+        handler_group = self.handler_group
+        self.app.add_handler(message_handler, group=handler_group)
+        self.app.add_handler(edited_message_handler, group=handler_group)
+        self.log(f"Automation 消息 handler group: {handler_group}")
         startup_tasks: list[asyncio.Task] = []
         timer_task: asyncio.Task | None = None
         try:
@@ -211,8 +223,8 @@ class UserAutomation(BaseUserWorker[AutomationConfig]):
                     task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            self.app.remove_handler(message_handler)
-            self.app.remove_handler(edited_message_handler)
+            self.app.remove_handler(message_handler, group=handler_group)
+            self.app.remove_handler(edited_message_handler, group=handler_group)
 
     def _has_trigger(self, rule: RuleConfig, trigger_type: str) -> bool:
         return any(trigger.type == trigger_type for trigger in rule.triggers)

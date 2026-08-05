@@ -1,6 +1,7 @@
 import asyncio
 import json
 import pathlib
+import sqlite3
 from datetime import datetime, timezone
 from io import BytesIO
 from types import SimpleNamespace
@@ -248,7 +249,7 @@ async def test_client_context_manager_reference_counting_and_start_stop(
 
 
 @pytest.mark.asyncio
-async def test_client_context_manager_ignores_connection_error_during_start(
+async def test_client_context_manager_rolls_back_connection_error_during_start(
     monkeypatch, tmp_path
 ):
     import tg_signer.core as core
@@ -266,12 +267,80 @@ async def test_client_context_manager_ignores_connection_error_during_start(
     client = get_client(name="acct", workdir=tmp_path)
     key = client.key
 
+    with pytest.raises(ConnectionError, match="temporary network issue"):
+        async with client:
+            pass
+
+    assert start_calls == 1
+    assert core._CLIENT_REFS[key] == 0
+    assert key not in core._CLIENT_INSTANCES
+    assert get_client(name="acct", workdir=tmp_path) is not client
+
+
+@pytest.mark.asyncio
+async def test_client_context_manager_retries_locked_session(monkeypatch, tmp_path):
+    import tg_signer.core as core
+
+    start_calls = 0
+    stop_calls = 0
+
+    async def fake_start(self):
+        del self
+        nonlocal start_calls
+        start_calls += 1
+        if start_calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+
+    async def fake_stop(self):
+        del self
+        nonlocal stop_calls
+        stop_calls += 1
+
+    monkeypatch.setattr(core.Client, "start", fake_start)
+    monkeypatch.setattr(core.Client, "stop", fake_stop)
+    monkeypatch.setattr(core, "_CLIENT_SQLITE_LOCK_RETRY_DELAYS", (0,))
+
+    client = get_client(name="acct", workdir=tmp_path)
+    key = client.key
+
     async with client as current:
         assert current is client
         assert core._CLIENT_REFS[key] == 1
 
-    assert start_calls == 1
+    assert start_calls == 2
+    assert stop_calls == 1
+    assert core._CLIENT_REFS[key] == 0
     assert key not in core._CLIENT_INSTANCES
+
+
+@pytest.mark.asyncio
+async def test_client_context_manager_rolls_back_after_lock_retries_exhausted(
+    monkeypatch, tmp_path
+):
+    import tg_signer.core as core
+
+    start_calls = 0
+
+    async def fake_start(self):
+        del self
+        nonlocal start_calls
+        start_calls += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(core.Client, "start", fake_start)
+    monkeypatch.setattr(core, "_CLIENT_SQLITE_LOCK_RETRY_DELAYS", (0,))
+
+    client = get_client(name="acct", workdir=tmp_path)
+    key = client.key
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        async with client:
+            pass
+
+    assert start_calls == 2
+    assert core._CLIENT_REFS[key] == 0
+    assert key not in core._CLIENT_INSTANCES
+    assert get_client(name="acct", workdir=tmp_path) is not client
 
 
 @pytest.mark.asyncio
