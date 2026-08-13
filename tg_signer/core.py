@@ -159,13 +159,10 @@ def readable_topic(topic) -> str:
     )
 
 
+# Keep one Client per Session path for the lifetime of the process. Workers retain
+# their Client while sleeping between schedules, so evicting an idle instance would
+# allow a later worker to open the same SQLite Session with a second Client.
 _CLIENT_INSTANCES: dict[str, "Client"] = {}
-
-# reference counts and async locks for shared client lifecycle management
-# Keyed by account name. Use asyncio locks to serialize start/stop operations
-# so multiple coroutines in the same process can safely share one Client.
-_CLIENT_REFS: defaultdict[str, int] = defaultdict(int)
-_CLIENT_ASYNC_LOCKS: dict[str, asyncio.Lock] = {}
 
 # login bootstrap state keyed by account key. This prevents concurrent tasks
 # from repeatedly calling get_me/get_dialogs for the same account.
@@ -188,6 +185,8 @@ class Client(SafeGetForumTopics, BaseClient):
         key = kwargs.pop("key", None)
         super().__init__(name, *args, **kwargs)
         self.key = key or str(pathlib.Path(self.workdir).joinpath(self.name).resolve())
+        self._context_refs = 0
+        self._lifecycle_lock = asyncio.Lock()
         if self.in_memory and not self.session_string:
             self.load_session_string()
             self.storage = SQLiteStorage(
@@ -227,17 +226,11 @@ class Client(SafeGetForumTopics, BaseClient):
                 await asyncio.sleep(delay)
 
     def _rollback_failed_enter(self) -> None:
-        _CLIENT_REFS[self.key] = 0
-        if _CLIENT_INSTANCES.get(self.key) is self:
-            _CLIENT_INSTANCES.pop(self.key, None)
+        self._context_refs = 0
 
     async def __aenter__(self):
-        lock = _CLIENT_ASYNC_LOCKS.get(self.key)
-        if lock is None:
-            lock = asyncio.Lock()
-            _CLIENT_ASYNC_LOCKS[self.key] = lock
-        async with lock:
-            if _CLIENT_REFS[self.key] == 0:
+        async with self._lifecycle_lock:
+            if self._context_refs == 0:
                 try:
                     await self._start_with_retry()
                 except ConnectionError:
@@ -249,22 +242,17 @@ class Client(SafeGetForumTopics, BaseClient):
                     await self._close_storage_after_failed_start()
                     self._rollback_failed_enter()
                     raise
-            _CLIENT_REFS[self.key] += 1
+            self._context_refs += 1
             return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        lock = _CLIENT_ASYNC_LOCKS.get(self.key)
-        if lock is None:
-            return
-        async with lock:
-            _CLIENT_REFS[self.key] = max(_CLIENT_REFS[self.key] - 1, 0)
-            if _CLIENT_REFS[self.key] == 0:
+        async with self._lifecycle_lock:
+            self._context_refs = max(self._context_refs - 1, 0)
+            if self._context_refs == 0:
                 try:
                     await self.stop()
                 except ConnectionError:
                     pass
-                if _CLIENT_INSTANCES.get(self.key) is self:
-                    _CLIENT_INSTANCES.pop(self.key, None)
 
     @property
     def session_string_file(self):

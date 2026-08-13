@@ -3,6 +3,7 @@
 ## 版本变动日志
 
 ### 未发布
+- 修复定时 Worker 在共享 Client 正常停止后可能创建同账号第二个 Client，导致 Session 锁定的问题
 - 修复共享 Telegram Client 启动失败后引用计数未回滚、Session SQLite 锁无重试，以及同账号多个 Automation 监听器互相阻塞的问题
 - 修复 WebUI JSON 编辑器在 text 模式修改配置后，校验或保存时报 `'json'` 的问题
 - 签到后续动作超时或失败时，会先回查本次实时消息与 Callback Answer；已匹配成功关键词则按成功处理

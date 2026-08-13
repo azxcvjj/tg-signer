@@ -223,29 +223,67 @@ async def test_client_context_manager_reference_counting_and_start_stop(
     async with client as c1:
         assert c1 is client
         # refcount should be 1
-        assert core._CLIENT_REFS[key] == 1
+        assert client._context_refs == 1
         assert getattr(client, "_fake_started", False) is True
 
         # nested enter should not call start again
         async with client as c2:
             assert c2 is client
-            assert core._CLIENT_REFS[key] == 2
+            assert client._context_refs == 2
             assert getattr(client, "_fake_started", False) is True
 
         # after inner exit refcount back to 1 and still started
-        assert core._CLIENT_REFS[key] == 1
+        assert client._context_refs == 1
         assert getattr(client, "_fake_started", False) is True
 
     # after outer exit refcount should be 0 and stop should have been called
-    assert core._CLIENT_REFS[key] == 0
+    assert client._context_refs == 0
     assert getattr(client, "_fake_started", False) is False
 
     # ensure start and stop each called exactly once
     assert start_stop_calls.count("start") == 1
     assert start_stop_calls.count("stop") == 1
 
-    # instance should be removed from cache after stop
-    assert key not in core._CLIENT_INSTANCES
+    # Keep the account-level singleton cached so sleeping workers cannot later
+    # coexist with a newly-created Client for the same SQLite Session.
+    assert core._CLIENT_INSTANCES[key] is client
+    assert get_client(name=name, workdir=tmp_path) is client
+
+
+@pytest.mark.asyncio
+async def test_client_is_reused_across_separate_worker_run_cycles(
+    monkeypatch, tmp_path
+):
+    import tg_signer.core as core
+
+    started_clients = []
+    stopped_clients = []
+
+    async def fake_start(self):
+        started_clients.append(self)
+
+    async def fake_stop(self):
+        stopped_clients.append(self)
+
+    monkeypatch.setattr(core.Client, "start", fake_start)
+    monkeypatch.setattr(core.Client, "stop", fake_stop)
+
+    first_worker_client = get_client(name="acct", workdir=tmp_path)
+    async with first_worker_client:
+        pass
+
+    later_worker_client = get_client(name="acct", workdir=tmp_path)
+    assert later_worker_client is first_worker_client
+
+    async with later_worker_client:
+        pass
+    async with first_worker_client:
+        pass
+
+    assert set(started_clients) == {first_worker_client}
+    assert set(stopped_clients) == {first_worker_client}
+    assert len(started_clients) == 3
+    assert len(stopped_clients) == 3
 
 
 @pytest.mark.asyncio
@@ -272,9 +310,9 @@ async def test_client_context_manager_rolls_back_connection_error_during_start(
             pass
 
     assert start_calls == 1
-    assert core._CLIENT_REFS[key] == 0
-    assert key not in core._CLIENT_INSTANCES
-    assert get_client(name="acct", workdir=tmp_path) is not client
+    assert client._context_refs == 0
+    assert core._CLIENT_INSTANCES[key] is client
+    assert get_client(name="acct", workdir=tmp_path) is client
 
 
 @pytest.mark.asyncio
@@ -305,12 +343,12 @@ async def test_client_context_manager_retries_locked_session(monkeypatch, tmp_pa
 
     async with client as current:
         assert current is client
-        assert core._CLIENT_REFS[key] == 1
+        assert client._context_refs == 1
 
     assert start_calls == 2
     assert stop_calls == 1
-    assert core._CLIENT_REFS[key] == 0
-    assert key not in core._CLIENT_INSTANCES
+    assert client._context_refs == 0
+    assert core._CLIENT_INSTANCES[key] is client
 
 
 @pytest.mark.asyncio
@@ -338,9 +376,9 @@ async def test_client_context_manager_rolls_back_after_lock_retries_exhausted(
             pass
 
     assert start_calls == 2
-    assert core._CLIENT_REFS[key] == 0
-    assert key not in core._CLIENT_INSTANCES
-    assert get_client(name="acct", workdir=tmp_path) is not client
+    assert client._context_refs == 0
+    assert core._CLIENT_INSTANCES[key] is client
+    assert get_client(name="acct", workdir=tmp_path) is client
 
 
 @pytest.mark.asyncio
@@ -367,10 +405,11 @@ async def test_client_context_manager_ignores_connection_error_during_stop(
     key = client.key
 
     async with client:
-        assert core._CLIENT_REFS[key] == 1
+        assert client._context_refs == 1
 
     assert stop_calls == 1
-    assert key not in core._CLIENT_INSTANCES
+    assert client._context_refs == 0
+    assert core._CLIENT_INSTANCES[key] is client
 
 
 @pytest.mark.asyncio
