@@ -51,6 +51,14 @@ WebUI 的“配置管理”页面支持 signer、monitor 和 automation JSON 配
 - 容器或 WebUI 重启后自动恢复已启用的任务
 - 启动、停止和自动恢复长期监听的 Automation 任务
 
+WebUI 的“大模型”页面可配置主模型及备用视觉模型的 OpenAI 兼容接口。
+图片识别遇到内容审核拒绝、超时、限流、网络错误、无效 JSON 或无效选项时，
+会在同一次验证码有效期内立即切换备用服务商。默认主模型与备用模型超时分别为
+8 秒和 10 秒。密钥保存到 `<workdir>/.openai_config.json` 且不会在页面回显；
+Docker 环境变量仍具有更高优先级。备用服务商也可使用
+`OPENAI_FALLBACK_API_KEY`、`OPENAI_FALLBACK_BASE_URL`、
+`OPENAI_FALLBACK_MODEL` 和 `OPENAI_FALLBACK_IMAGE_TIMEOUT` 配置。
+
 WebUI 会从 Session 目录读取 `<account>.session`。Docker 镜像的默认 Session
 目录为当前工作目录 `/opt/tg-signer`；也可以在“基础设置”中修改，或通过
 `TG_SIGNER_SESSION_DIR` 环境变量指定。自动启动列表保存在
@@ -266,7 +274,8 @@ tg-signer run linuxdo
 1. 输入对应的数字选择动作: 2
 2. 输入要发送的骰子（如 🎲, 🎯）: 🎲
 3. 是否继续添加动作？(y/N)：n
-在运行前请通过环境变量正确设置`OPENAI_API_KEY`, `OPENAI_BASE_URL`。默认模型为"gpt-4o", 可通过环境变量`OPENAI_MODEL`更改。
+在运行前可通过 WebUI“大模型”页面或环境变量设置 `OPENAI_API_KEY`、
+`OPENAI_BASE_URL`。默认模型为 "gpt-4o"，可通过 `OPENAI_MODEL` 更改。
 六. 等待N秒后删除签到消息（发送消息后等待进行删除, '0'表示立即删除, 不需要删除直接回车）, N: 10
 ╔════════════════════════════════════════════════╗
 ║ Chat ID: 7661096533                            ║

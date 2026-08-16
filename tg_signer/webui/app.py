@@ -6,6 +6,12 @@ from typing import Callable, Dict
 from nicegui import app, ui
 from pydantic import TypeAdapter
 
+from tg_signer.ai_tools import (
+    DEFAULT_FALLBACK_IMAGE_TIMEOUT,
+    DEFAULT_IMAGE_TIMEOUT,
+    FALLBACK_API_KEY_ENV,
+    OpenAIConfigManager,
+)
 from tg_signer.sign_notifications import (
     BOT_TOKEN_ENV,
     CHAT_ID_ENV,
@@ -496,6 +502,174 @@ class TodayOverviewBlock:
     def __call__(self) -> None:
         self.load_settings()
         self.refresh()
+
+
+class LLMConfigBlock:
+    def __init__(self) -> None:
+        with ui.card().classes("w-full shadow-md"):
+            ui.label("主模型服务商").classes("text-lg font-semibold")
+            ui.label(
+                "支持 OpenAI 兼容接口。密钥框留空保存会保留原密钥；已保存密钥不会回显。"
+            ).classes("text-sm text-gray-500")
+            with ui.row().classes("items-end w-full gap-3 flex-wrap"):
+                self.primary_api_key = ui.input(
+                    label="API Key（留空保留）",
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("min-w-[280px]")
+                self.primary_base_url = ui.input(
+                    label="Base URL",
+                    placeholder="https://api.openai.com/v1",
+                ).classes("min-w-[320px]")
+                self.primary_model = ui.input(
+                    label="模型",
+                    placeholder="gpt-4o",
+                ).classes("min-w-[220px]")
+                self.primary_timeout = ui.number(
+                    label="图片识别超时（秒）",
+                    min=1,
+                    max=20,
+                    step=1,
+                ).classes("w-48")
+            self.primary_status = ui.label("").classes("text-sm text-gray-500")
+
+        with ui.card().classes("w-full shadow-md"):
+            ui.label("备用视觉模型服务商").classes("text-lg font-semibold")
+            ui.label(
+                "主模型遇到图片审核拒绝、超时、限流、网络错误或无效结果时立即切换。"
+            ).classes("text-sm text-gray-500")
+            self.fallback_enabled = ui.switch("启用备用视觉模型")
+            with ui.row().classes("items-end w-full gap-3 flex-wrap"):
+                self.fallback_api_key = ui.input(
+                    label="备用 API Key（留空保留）",
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("min-w-[280px]")
+                self.fallback_base_url = ui.input(
+                    label="备用 Base URL",
+                    placeholder="https://provider.example/v1",
+                ).classes("min-w-[320px]")
+                self.fallback_model = ui.input(
+                    label="备用视觉模型",
+                    placeholder="vision-model-name",
+                ).classes("min-w-[220px]")
+                self.fallback_timeout = ui.number(
+                    label="备用识别超时（秒）",
+                    min=1,
+                    max=20,
+                    step=1,
+                ).classes("w-48")
+            self.fallback_status = ui.label("").classes("text-sm text-gray-500")
+            with ui.row().classes("gap-2"):
+                ui.button("保存大模型配置", icon="save", on_click=self.save)
+                ui.button("重新载入", icon="refresh", on_click=self.load).props(
+                    "outline"
+                )
+        self.load()
+
+    @staticmethod
+    def _clean(value) -> str | None:
+        cleaned = str(value or "").strip()
+        return cleaned or None
+
+    def load(self) -> None:
+        manager = OpenAIConfigManager(state.workdir)
+        effective = manager.load_config() or {}
+
+        self.primary_api_key.value = ""
+        self.primary_base_url.value = effective.get("base_url") or ""
+        self.primary_model.value = effective.get("model") or "gpt-4o"
+        self.primary_timeout.value = float(
+            effective.get("image_timeout", DEFAULT_IMAGE_TIMEOUT)
+        )
+        primary_source = "Docker 环境变量" if manager.has_env_config() else "WebUI 文件"
+        self.primary_status.text = (
+            f"主模型已配置（{primary_source}）"
+            if effective.get("api_key")
+            else "主模型尚未配置"
+        )
+
+        fallback_configured = bool(
+            effective.get("fallback_api_key") and effective.get("fallback_model")
+        )
+        self.fallback_enabled.value = fallback_configured
+        self.fallback_api_key.value = ""
+        self.fallback_base_url.value = effective.get("fallback_base_url") or ""
+        self.fallback_model.value = effective.get("fallback_model") or ""
+        self.fallback_timeout.value = float(
+            effective.get(
+                "fallback_image_timeout",
+                DEFAULT_FALLBACK_IMAGE_TIMEOUT,
+            )
+        )
+        fallback_from_env = bool(os.environ.get(FALLBACK_API_KEY_ENV))
+        self.fallback_status.text = (
+            "备用视觉模型已配置（Docker 环境变量）"
+            if fallback_configured and fallback_from_env
+            else (
+                "备用视觉模型已配置（WebUI 文件）"
+                if fallback_configured
+                else "备用视觉模型尚未配置"
+            )
+        )
+        for control in (
+            self.primary_api_key,
+            self.primary_base_url,
+            self.primary_model,
+            self.primary_timeout,
+            self.primary_status,
+            self.fallback_enabled,
+            self.fallback_api_key,
+            self.fallback_base_url,
+            self.fallback_model,
+            self.fallback_timeout,
+            self.fallback_status,
+        ):
+            control.update()
+
+    def save(self) -> None:
+        try:
+            manager = OpenAIConfigManager(state.workdir)
+            current = manager.load_file_config() or {}
+            primary_api_key = self._clean(self.primary_api_key.value) or current.get(
+                "api_key"
+            )
+            if not primary_api_key and not manager.has_env_config():
+                raise ValueError("请填写主模型 API Key")
+
+            fallback_enabled = bool(self.fallback_enabled.value)
+            fallback_api_key = None
+            fallback_base_url = None
+            fallback_model = None
+            if fallback_enabled:
+                fallback_api_key = self._clean(
+                    self.fallback_api_key.value
+                ) or current.get("fallback_api_key")
+                fallback_base_url = self._clean(self.fallback_base_url.value)
+                fallback_model = self._clean(self.fallback_model.value)
+                if not fallback_api_key and not os.environ.get(FALLBACK_API_KEY_ENV):
+                    raise ValueError("请填写备用服务商 API Key")
+                if not fallback_model:
+                    raise ValueError("请填写备用视觉模型名称")
+
+            manager.save_config(
+                primary_api_key or "",
+                base_url=self._clean(self.primary_base_url.value),
+                model=self._clean(self.primary_model.value),
+                image_timeout=float(
+                    self.primary_timeout.value or DEFAULT_IMAGE_TIMEOUT
+                ),
+                fallback_api_key=fallback_api_key,
+                fallback_base_url=fallback_base_url,
+                fallback_model=fallback_model,
+                fallback_image_timeout=float(
+                    self.fallback_timeout.value or DEFAULT_FALLBACK_IMAGE_TIMEOUT
+                ),
+            )
+            self.load()
+            ui.notify("大模型配置已保存，后续识别立即生效", type="positive")
+        except Exception as exc:  # noqa: BLE001
+            notify_error(exc)
 
 
 class TaskRuntimeBlock:
@@ -1015,6 +1189,7 @@ def _build_dashboard(container) -> None:
 
         with ui.tabs().classes("w-full") as tabs:
             tab_configs = ui.tab("配置管理")
+            tab_llm = ui.tab("大模型")
             tab_overview = ui.tab("今日概览")
             tab_runtime = ui.tab("任务运行")
             tab_users = ui.tab("用户信息")
@@ -1044,6 +1219,13 @@ def _build_dashboard(container) -> None:
                         refreshers.append(MonitorBlock(MONITOR_TEMPLATE))
                     with ui.tab_panel(tab_automation):
                         refreshers.append(AutomationBlock(AUTOMATION_TEMPLATE))
+
+            with ui.tab_panel(tab_llm):
+                ui.label(
+                    "配置主模型和备用视觉模型；设置保存在当前工作目录中。"
+                ).classes("text-gray-600")
+                llm_block = LLMConfigBlock()
+                refreshers.append(llm_block.load)
 
             with ui.tab_panel(tab_overview):
                 overview_block = TodayOverviewBlock()

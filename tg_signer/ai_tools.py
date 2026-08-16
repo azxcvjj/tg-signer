@@ -1,12 +1,14 @@
+import asyncio
 import base64
 import json
+import logging
 import os
 import pathlib
 from typing import TYPE_CHECKING, Union
 
 import json_repair
 from pydantic import TypeAdapter
-from typing_extensions import Optional, Required, TypedDict
+from typing_extensions import Optional, TypedDict
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI  # 在性能弱的机器上导入openai包实在有些慢
@@ -14,6 +16,16 @@ if TYPE_CHECKING:
 from tg_signer.utils import UserInput, print_to_user
 
 DEFAULT_MODEL = "gpt-4o"
+DEFAULT_IMAGE_TIMEOUT = 8.0
+DEFAULT_FALLBACK_IMAGE_TIMEOUT = 10.0
+
+FALLBACK_API_KEY_ENV = "OPENAI_FALLBACK_API_KEY"
+FALLBACK_BASE_URL_ENV = "OPENAI_FALLBACK_BASE_URL"
+FALLBACK_MODEL_ENV = "OPENAI_FALLBACK_MODEL"
+IMAGE_TIMEOUT_ENV = "OPENAI_IMAGE_TIMEOUT"
+FALLBACK_IMAGE_TIMEOUT_ENV = "OPENAI_FALLBACK_IMAGE_TIMEOUT"
+
+logger = logging.getLogger("tg-signer")
 
 
 def encode_image(image: bytes):
@@ -21,9 +33,14 @@ def encode_image(image: bytes):
 
 
 class OpenAIConfig(TypedDict, total=False):
-    api_key: Required[str]
+    api_key: str
     base_url: Optional[str]
     model: Optional[str]
+    image_timeout: float
+    fallback_api_key: Optional[str]
+    fallback_base_url: Optional[str]
+    fallback_model: Optional[str]
+    fallback_image_timeout: float
 
 
 class OpenAIConfigManager:
@@ -37,7 +54,7 @@ class OpenAIConfigManager:
         return bool(os.environ.get("OPENAI_API_KEY"))
 
     def has_config(self) -> bool:
-        return self.has_env_config() and bool(self.load_file_config())
+        return bool(self.load_config())
 
     def load_file_config(self) -> Optional[dict]:
         config_file = self.get_config_file()
@@ -47,21 +64,58 @@ class OpenAIConfigManager:
             return TypeAdapter(OpenAIConfig).validate_python(c)
         return None
 
-    def save_config(self, api_key: str, base_url: str = None, model: str = None):
+    def save_config(
+        self,
+        api_key: str,
+        base_url: str = None,
+        model: str = None,
+        *,
+        image_timeout: float = DEFAULT_IMAGE_TIMEOUT,
+        fallback_api_key: str = None,
+        fallback_base_url: str = None,
+        fallback_model: str = None,
+        fallback_image_timeout: float = DEFAULT_FALLBACK_IMAGE_TIMEOUT,
+    ):
         config_file = self.get_config_file()
-        config = OpenAIConfig(api_key=api_key, base_url=base_url, model=model)
+        config = OpenAIConfig(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            image_timeout=image_timeout,
+            fallback_api_key=fallback_api_key,
+            fallback_base_url=fallback_base_url,
+            fallback_model=fallback_model,
+            fallback_image_timeout=fallback_image_timeout,
+        )
+        config_file.parent.mkdir(parents=True, exist_ok=True)
         with open(config_file, "w", encoding="utf-8") as fp:
             json.dump(config, fp, ensure_ascii=False, indent=2)
+        os.chmod(config_file, 0o600)
 
     def load_config(self) -> Optional[OpenAIConfig]:
-        # 环境变量优先
+        config = dict(self.load_file_config() or {})
+        # Environment variables override their corresponding file values while
+        # still allowing the fallback provider to be configured in the WebUI.
         if self.has_env_config():
-            return OpenAIConfig(
+            config.update(
                 api_key=os.environ["OPENAI_API_KEY"],
                 base_url=os.environ.get("OPENAI_BASE_URL"),
                 model=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL),
             )
-        return self.load_file_config()
+        env_mappings = {
+            FALLBACK_API_KEY_ENV: "fallback_api_key",
+            FALLBACK_BASE_URL_ENV: "fallback_base_url",
+            FALLBACK_MODEL_ENV: "fallback_model",
+            IMAGE_TIMEOUT_ENV: "image_timeout",
+            FALLBACK_IMAGE_TIMEOUT_ENV: "fallback_image_timeout",
+        }
+        for env_name, config_name in env_mappings.items():
+            value = os.environ.get(env_name)
+            if value not in (None, ""):
+                config[config_name] = value
+        if not config.get("api_key"):
+            return None
+        return TypeAdapter(OpenAIConfig).validate_python(config)
 
     def ask_for_config(self):
         print_to_user("开始配置OpenAI API并保存至本地。")
@@ -107,6 +161,61 @@ class AITools:
             api_key=cfg["api_key"], base_url=cfg.get("base_url")
         )
         self.default_model = cfg.get("model") or DEFAULT_MODEL
+        self.image_timeout = max(
+            float(cfg.get("image_timeout", DEFAULT_IMAGE_TIMEOUT)), 1.0
+        )
+        fallback_api_key = cfg.get("fallback_api_key")
+        fallback_model = cfg.get("fallback_model")
+        self.fallback_client = None
+        self.fallback_model = fallback_model
+        if fallback_api_key and fallback_model:
+            self.fallback_client = get_openai_client(
+                api_key=fallback_api_key,
+                base_url=cfg.get("fallback_base_url"),
+            )
+        self.fallback_image_timeout = max(
+            float(
+                cfg.get(
+                    "fallback_image_timeout",
+                    DEFAULT_FALLBACK_IMAGE_TIMEOUT,
+                )
+            ),
+            1.0,
+        )
+
+    @staticmethod
+    def _safe_error_summary(exc: Exception) -> str:
+        status_code = getattr(exc, "status_code", None)
+        if status_code:
+            return f"{exc.__class__.__name__} HTTP {status_code}"
+        return exc.__class__.__name__
+
+    async def _request_image_option(
+        self,
+        *,
+        client: "AsyncOpenAI",
+        model: str,
+        messages: list[dict],
+        temperature: float,
+        timeout: float,
+        option_count: int,
+    ) -> int:
+        completion = await asyncio.wait_for(
+            client.chat.completions.create(
+                messages=messages,
+                model=model,
+                response_format={"type": "json_object"},
+                stream=False,
+                temperature=temperature,
+            ),
+            timeout=timeout,
+        )
+        message = completion.choices[0].message
+        result = json_repair.loads(message.content)
+        option = int(result["option"])
+        if option < 0 or option >= option_count:
+            raise ValueError("image model returned an invalid option index")
+        return option
 
     async def choose_option_by_image(
         self,
@@ -142,17 +251,37 @@ class AITools:
                 ],
             },
         ]
-        # noinspection PyTypeChecker
-        completion = await client.chat.completions.create(
-            messages=messages,
-            model=model,
-            response_format={"type": "json_object"},
-            stream=False,
-            temperature=temperature,
-        )
-        message = completion.choices[0].message
-        result = json_repair.loads(message.content)
-        return int(result["option"])
+        try:
+            return await self._request_image_option(
+                client=client,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                timeout=self.image_timeout,
+                option_count=len(options),
+            )
+        except Exception as primary_exc:
+            if self.fallback_client is None or client is not self.client:
+                raise
+            logger.warning(
+                "主模型图像识别失败，切换备用服务商: %s",
+                self._safe_error_summary(primary_exc),
+            )
+            try:
+                return await self._request_image_option(
+                    client=self.fallback_client,
+                    model=self.fallback_model,
+                    messages=messages,
+                    temperature=temperature,
+                    timeout=self.fallback_image_timeout,
+                    option_count=len(options),
+                )
+            except Exception as fallback_exc:
+                raise RuntimeError(
+                    "主模型与备用模型图像识别均失败："
+                    f"{self._safe_error_summary(primary_exc)}；"
+                    f"{self._safe_error_summary(fallback_exc)}"
+                ) from fallback_exc
 
     async def calculate_problem(
         self,

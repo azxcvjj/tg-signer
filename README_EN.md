@@ -47,6 +47,16 @@ configurations. The **Task Runtime** page manages signer and Automation tasks:
 - restore enabled tasks after the container or WebUI restarts.
 - start, stop, and restore long-running Automation listeners.
 
+The WebUI **LLM** page configures OpenAI-compatible primary and fallback vision
+providers. If image recognition is rejected by content moderation, times out,
+is rate-limited, encounters a network error, or returns an invalid result, the
+same verification attempt immediately falls back to the secondary provider.
+The default primary and fallback timeouts are 8 and 10 seconds. Keys are stored
+in `<workdir>/.openai_config.json` and are never echoed back in the page.
+Docker environment variables still take precedence. The fallback can also be
+configured with `OPENAI_FALLBACK_API_KEY`, `OPENAI_FALLBACK_BASE_URL`,
+`OPENAI_FALLBACK_MODEL`, and `OPENAI_FALLBACK_IMAGE_TIMEOUT`.
+
 The WebUI discovers `<account>.session` files in the configured session
 directory. The Docker image defaults to the current `/opt/tg-signer` directory.
 You can change it under **Basic Settings** or set `TG_SIGNER_SESSION_DIR`.
@@ -287,7 +297,8 @@ Action 5:
 1. Enter the number of the action: 2
 2. Enter the dice emoji to send (for example 🎲, 🎯): 🎲
 3. Continue adding actions? (y/N): n
-Before running, set `OPENAI_API_KEY` and `OPENAI_BASE_URL` correctly via environment variables.
+Before running, configure `OPENAI_API_KEY` and `OPENAI_BASE_URL` from the WebUI
+LLM page or via environment variables.
 The default model is "gpt-4o", and can be changed with `OPENAI_MODEL`.
 6. Delete the check-in message after N seconds (wait N seconds after sending before deleting; enter '0' for immediate deletion, or press Enter to keep it), N: 10
 ╔════════════════════════════════════════════════╗
