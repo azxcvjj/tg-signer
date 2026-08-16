@@ -24,6 +24,15 @@ class FakeCompletions:
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
 
+class TimeoutOnceCompletions(FakeCompletions):
+    async def create(self, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            await asyncio.sleep(0.05)
+        message = SimpleNamespace(content=self.result)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+
 def fake_client(completions):
     return SimpleNamespace(chat=SimpleNamespace(completions=completions))
 
@@ -102,6 +111,65 @@ async def test_choose_image_reports_both_provider_failures(monkeypatch):
 
     with pytest.raises(RuntimeError, match="主模型与备用模型图像识别均失败"):
         await tools.choose_option_by_image(b"image", "question", [(0, "A")])
+
+
+@pytest.mark.asyncio
+async def test_choose_image_retries_fallback_once_after_timeout(monkeypatch):
+    class SensitiveError(Exception):
+        status_code = 422
+
+    primary = FakeCompletions(error=SensitiveError("image is sensitive"))
+    fallback = TimeoutOnceCompletions(result='{"option": 0}')
+    clients = iter([fake_client(primary), fake_client(fallback)])
+    monkeypatch.setattr(
+        "tg_signer.ai_tools.get_openai_client", lambda **_: next(clients)
+    )
+
+    tools = AITools(
+        {
+            "api_key": "primary",
+            "model": "primary-vision",
+            "fallback_api_key": "fallback",
+            "fallback_model": "fallback-vision",
+            "fallback_image_timeout": 0.01,
+        }
+    )
+    tools.fallback_image_timeout = 0.01
+
+    assert await tools.choose_option_by_image(b"image", "question", [(0, "A")]) == 0
+    assert primary.calls == 1
+    assert fallback.calls == 2
+
+
+def test_timeout_error_detection_supports_openai_compatible_clients():
+    APITimeoutError = type("APITimeoutError", (Exception,), {})
+
+    assert AITools._is_timeout_error(TimeoutError())
+    assert AITools._is_timeout_error(APITimeoutError())
+    assert not AITools._is_timeout_error(ConnectionError())
+
+
+@pytest.mark.asyncio
+async def test_choose_image_does_not_retry_non_timeout_fallback_error(monkeypatch):
+    primary = FakeCompletions(error=TimeoutError("primary"))
+    fallback = FakeCompletions(error=ConnectionError("fallback"))
+    clients = iter([fake_client(primary), fake_client(fallback)])
+    monkeypatch.setattr(
+        "tg_signer.ai_tools.get_openai_client", lambda **_: next(clients)
+    )
+
+    tools = AITools(
+        {
+            "api_key": "primary",
+            "model": "primary-vision",
+            "fallback_api_key": "fallback",
+            "fallback_model": "fallback-vision",
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="主模型与备用模型图像识别均失败"):
+        await tools.choose_option_by_image(b"image", "question", [(0, "A")])
+    assert fallback.calls == 1
 
 
 def test_config_merges_primary_environment_with_file_fallback(monkeypatch, tmp_path):

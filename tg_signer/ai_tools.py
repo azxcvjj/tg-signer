@@ -18,6 +18,8 @@ from tg_signer.utils import UserInput, print_to_user
 DEFAULT_MODEL = "gpt-4o"
 DEFAULT_IMAGE_TIMEOUT = 8.0
 DEFAULT_FALLBACK_IMAGE_TIMEOUT = 10.0
+IMAGE_RECOGNITION_BUDGET = 24.0
+FALLBACK_RETRY_TIMEOUT = 6.0
 
 FALLBACK_API_KEY_ENV = "OPENAI_FALLBACK_API_KEY"
 FALLBACK_BASE_URL_ENV = "OPENAI_FALLBACK_BASE_URL"
@@ -190,6 +192,14 @@ class AITools:
             return f"{exc.__class__.__name__} HTTP {status_code}"
         return exc.__class__.__name__
 
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        return isinstance(exc, TimeoutError) or exc.__class__.__name__ in {
+            "APITimeoutError",
+            "ConnectTimeout",
+            "ReadTimeout",
+        }
+
     async def _request_image_option(
         self,
         *,
@@ -226,6 +236,12 @@ class AITools:
         model: str = None,
         temperature=0.1,
     ) -> int:
+        started_at = asyncio.get_running_loop().time()
+
+        def remaining_budget() -> float:
+            elapsed = asyncio.get_running_loop().time() - started_at
+            return max(IMAGE_RECOGNITION_BUDGET - elapsed, 0.0)
+
         sys_prompt = """你是一个**图片识别助手**，可以根据提供的图片和问题选择出**唯一正确**的选项，如果你觉得每个都不对，也要给出一个你认为最符合的答案，以如下JSON格式输出你的回复：
     {
       "option": 1,  // 整数，表示选项的序号，从0开始。
@@ -257,7 +273,7 @@ class AITools:
                 model=model,
                 messages=messages,
                 temperature=temperature,
-                timeout=self.image_timeout,
+                timeout=min(self.image_timeout, remaining_budget()),
                 option_count=len(options),
             )
         except Exception as primary_exc:
@@ -273,10 +289,39 @@ class AITools:
                     model=self.fallback_model,
                     messages=messages,
                     temperature=temperature,
-                    timeout=self.fallback_image_timeout,
+                    timeout=min(
+                        self.fallback_image_timeout,
+                        remaining_budget(),
+                    ),
                     option_count=len(options),
                 )
             except Exception as fallback_exc:
+                if self._is_timeout_error(fallback_exc):
+                    retry_timeout = min(
+                        FALLBACK_RETRY_TIMEOUT,
+                        remaining_budget(),
+                    )
+                    if retry_timeout > 0:
+                        logger.warning(
+                            "备用模型图像识别超时，立即重试一次: timeout=%.1fs",
+                            retry_timeout,
+                        )
+                        try:
+                            return await self._request_image_option(
+                                client=self.fallback_client,
+                                model=self.fallback_model,
+                                messages=messages,
+                                temperature=temperature,
+                                timeout=retry_timeout,
+                                option_count=len(options),
+                            )
+                        except Exception as retry_exc:
+                            raise RuntimeError(
+                                "主模型、备用模型及其超时重试均失败："
+                                f"{self._safe_error_summary(primary_exc)}；"
+                                f"{self._safe_error_summary(fallback_exc)}；"
+                                f"{self._safe_error_summary(retry_exc)}"
+                            ) from retry_exc
                 raise RuntimeError(
                     "主模型与备用模型图像识别均失败："
                     f"{self._safe_error_summary(primary_exc)}；"

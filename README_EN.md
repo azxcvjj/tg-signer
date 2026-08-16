@@ -51,8 +51,10 @@ The WebUI **LLM** page configures OpenAI-compatible primary and fallback vision
 providers. If image recognition is rejected by content moderation, times out,
 is rate-limited, encounters a network error, or returns an invalid result, the
 same verification attempt immediately falls back to the secondary provider.
-The default primary and fallback timeouts are 8 and 10 seconds. Keys are stored
-in `<workdir>/.openai_config.json` and are never echoed back in the page.
+The default primary and fallback timeouts are 8 and 10 seconds. A timed-out
+fallback request is retried once within a total image-recognition budget of
+about 24 seconds. Keys are stored in `<workdir>/.openai_config.json` and are
+never echoed back in the page.
 Docker environment variables still take precedence. The fallback can also be
 configured with `OPENAI_FALLBACK_API_KEY`, `OPENAI_FALLBACK_BASE_URL`,
 `OPENAI_FALLBACK_MODEL`, and `OPENAI_FALLBACK_IMAGE_TIMEOUT`.
