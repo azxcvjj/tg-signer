@@ -145,6 +145,7 @@ def test_timeout_error_detection_supports_openai_compatible_clients():
     APITimeoutError = type("APITimeoutError", (Exception,), {})
 
     assert AITools._is_timeout_error(TimeoutError())
+    assert AITools._is_timeout_error(asyncio.TimeoutError())
     assert AITools._is_timeout_error(APITimeoutError())
     assert not AITools._is_timeout_error(ConnectionError())
 

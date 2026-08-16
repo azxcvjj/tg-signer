@@ -194,11 +194,14 @@ class AITools:
 
     @staticmethod
     def _is_timeout_error(exc: Exception) -> bool:
-        return isinstance(exc, TimeoutError) or exc.__class__.__name__ in {
-            "APITimeoutError",
-            "ConnectTimeout",
-            "ReadTimeout",
-        }
+        return isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or (
+            exc.__class__.__name__
+            in {
+                "APITimeoutError",
+                "ConnectTimeout",
+                "ReadTimeout",
+            }
+        )
 
     async def _request_image_option(
         self,
