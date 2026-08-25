@@ -699,7 +699,7 @@ async def test_client_get_forum_topics_handles_missing_top_message(
             date=datetime(2026, 3, 8, tzinfo=timezone.utc),
         )
 
-    def fake_parse_topic(_client, topic, messages, _users, _chats):
+    async def fake_parse_topic(_client, topic, messages, _users, _chats):
         if topic == "topic-1":
             return SimpleNamespace(id=1, title="A", top_message=messages[10])
         if topic == "topic-1-duplicate":
