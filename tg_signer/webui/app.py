@@ -526,7 +526,7 @@ class LLMConfigBlock:
                     placeholder="gpt-4o",
                 ).classes("min-w-[220px]")
                 self.primary_timeout = ui.number(
-                    label="图片识别超时（秒）",
+                    label="主模型首次/重试超时（秒）",
                     min=1,
                     max=20,
                     step=1,
@@ -536,7 +536,7 @@ class LLMConfigBlock:
         with ui.card().classes("w-full shadow-md"):
             ui.label("备用视觉模型服务商").classes("text-lg font-semibold")
             ui.label(
-                "主模型遇到图片审核拒绝、超时、限流、网络错误或无效结果时立即切换。"
+                "主模型临时失败时与备用模型并行竞速；审核拒绝等明确错误直接切换。"
             ).classes("text-sm text-gray-500")
             self.fallback_enabled = ui.switch("启用备用视觉模型")
             with ui.row().classes("items-end w-full gap-3 flex-wrap"):
@@ -554,7 +554,7 @@ class LLMConfigBlock:
                     placeholder="vision-model-name",
                 ).classes("min-w-[220px]")
                 self.fallback_timeout = ui.number(
-                    label="备用识别超时（秒）",
+                    label="备用竞速超时（秒）",
                     min=1,
                     max=20,
                     step=1,

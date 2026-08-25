@@ -52,10 +52,11 @@ WebUI 的“配置管理”页面支持 signer、monitor 和 automation JSON 配
 - 启动、停止和自动恢复长期监听的 Automation 任务
 
 WebUI 的“大模型”页面可配置主模型及备用视觉模型的 OpenAI 兼容接口。
-图片识别遇到内容审核拒绝、超时、限流、网络错误、无效 JSON 或无效选项时，
-会在同一次验证码有效期内立即切换备用服务商。默认主模型与备用模型超时分别为
-8 秒和 10 秒；备用模型超时后会立即限时重试一次，整个图片识别过程最多
-约 24 秒。密钥保存到 `<workdir>/.openai_config.json` 且不会在页面回显；
+主模型首次请求默认最多 10 秒；若发生超时或临时网络错误，主模型重试与备用
+模型会并行竞速，各自最多 10 秒，采用最先返回的合法答案并取消另一请求。
+审核拒绝、权限错误、无效 JSON 或无效选项等明确错误不会重试主模型，而是
+立即切换备用模型。整个图片识别过程最长约 20 秒。密钥保存到
+`<workdir>/.openai_config.json` 且不会在页面回显；
 Docker 环境变量仍具有更高优先级。备用服务商也可使用
 `OPENAI_FALLBACK_API_KEY`、`OPENAI_FALLBACK_BASE_URL`、
 `OPENAI_FALLBACK_MODEL` 和 `OPENAI_FALLBACK_IMAGE_TIMEOUT` 配置。

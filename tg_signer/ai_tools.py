@@ -16,10 +16,8 @@ if TYPE_CHECKING:
 from tg_signer.utils import UserInput, print_to_user
 
 DEFAULT_MODEL = "gpt-4o"
-DEFAULT_IMAGE_TIMEOUT = 8.0
+DEFAULT_IMAGE_TIMEOUT = 10.0
 DEFAULT_FALLBACK_IMAGE_TIMEOUT = 10.0
-IMAGE_RECOGNITION_BUDGET = 24.0
-FALLBACK_RETRY_TIMEOUT = 6.0
 
 FALLBACK_API_KEY_ENV = "OPENAI_FALLBACK_API_KEY"
 FALLBACK_BASE_URL_ENV = "OPENAI_FALLBACK_BASE_URL"
@@ -203,6 +201,17 @@ class AITools:
             }
         )
 
+    @classmethod
+    def _is_transient_error(cls, exc: Exception) -> bool:
+        return cls._is_timeout_error(exc) or exc.__class__.__name__ in {
+            "APIConnectionError",
+            "ConnectError",
+            "ConnectionError",
+            "NetworkError",
+            "ReadError",
+            "RemoteProtocolError",
+        }
+
     async def _request_image_option(
         self,
         *,
@@ -230,6 +239,62 @@ class AITools:
             raise ValueError("image model returned an invalid option index")
         return option
 
+    async def _race_image_options(
+        self,
+        *,
+        primary_client: "AsyncOpenAI",
+        primary_model: str,
+        messages: list[dict],
+        temperature: float,
+        option_count: int,
+    ) -> int:
+        async def request(label, client, model, timeout):
+            try:
+                result = await self._request_image_option(
+                    client=client,
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    timeout=timeout,
+                    option_count=option_count,
+                )
+                return label, result, None
+            except Exception as exc:  # noqa: BLE001
+                return label, None, exc
+
+        tasks = [
+            asyncio.create_task(
+                request(
+                    "主模型重试",
+                    primary_client,
+                    primary_model,
+                    self.image_timeout,
+                )
+            ),
+            asyncio.create_task(
+                request(
+                    "备用模型",
+                    self.fallback_client,
+                    self.fallback_model,
+                    self.fallback_image_timeout,
+                )
+            ),
+        ]
+        failures = []
+        try:
+            for completed in asyncio.as_completed(tasks):
+                label, result, error = await completed
+                if error is None:
+                    logger.info("图片识别并行竞速完成，采用%s结果", label)
+                    return result
+                failures.append(f"{label}: {self._safe_error_summary(error)}")
+            raise RuntimeError("图片识别并行竞速均失败：" + "；".join(failures))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def choose_option_by_image(
         self,
         image: bytes,
@@ -239,12 +304,6 @@ class AITools:
         model: str = None,
         temperature=0.1,
     ) -> int:
-        started_at = asyncio.get_running_loop().time()
-
-        def remaining_budget() -> float:
-            elapsed = asyncio.get_running_loop().time() - started_at
-            return max(IMAGE_RECOGNITION_BUDGET - elapsed, 0.0)
-
         sys_prompt = """你是一个**图片识别助手**，可以根据提供的图片和问题选择出**唯一正确**的选项，如果你觉得每个都不对，也要给出一个你认为最符合的答案，以如下JSON格式输出你的回复：
     {
       "option": 1,  // 整数，表示选项的序号，从0开始。
@@ -276,14 +335,33 @@ class AITools:
                 model=model,
                 messages=messages,
                 temperature=temperature,
-                timeout=min(self.image_timeout, remaining_budget()),
+                timeout=self.image_timeout,
                 option_count=len(options),
             )
         except Exception as primary_exc:
             if self.fallback_client is None or client is not self.client:
                 raise
+            if self._is_transient_error(primary_exc):
+                logger.warning(
+                    "主模型图像识别临时失败，开始主模型重试与备用模型并行竞速: %s",
+                    self._safe_error_summary(primary_exc),
+                )
+                try:
+                    return await self._race_image_options(
+                        primary_client=client,
+                        primary_model=model,
+                        messages=messages,
+                        temperature=temperature,
+                        option_count=len(options),
+                    )
+                except Exception as race_exc:
+                    raise RuntimeError(
+                        "主模型首次请求及并行竞速均失败："
+                        f"{self._safe_error_summary(primary_exc)}；{race_exc}"
+                    ) from race_exc
+
             logger.warning(
-                "主模型图像识别失败，切换备用服务商: %s",
+                "主模型图像识别明确失败，直接切换备用模型: %s",
                 self._safe_error_summary(primary_exc),
             )
             try:
@@ -292,39 +370,10 @@ class AITools:
                     model=self.fallback_model,
                     messages=messages,
                     temperature=temperature,
-                    timeout=min(
-                        self.fallback_image_timeout,
-                        remaining_budget(),
-                    ),
+                    timeout=self.fallback_image_timeout,
                     option_count=len(options),
                 )
             except Exception as fallback_exc:
-                if self._is_timeout_error(fallback_exc):
-                    retry_timeout = min(
-                        FALLBACK_RETRY_TIMEOUT,
-                        remaining_budget(),
-                    )
-                    if retry_timeout > 0:
-                        logger.warning(
-                            "备用模型图像识别超时，立即重试一次: timeout=%.1fs",
-                            retry_timeout,
-                        )
-                        try:
-                            return await self._request_image_option(
-                                client=self.fallback_client,
-                                model=self.fallback_model,
-                                messages=messages,
-                                temperature=temperature,
-                                timeout=retry_timeout,
-                                option_count=len(options),
-                            )
-                        except Exception as retry_exc:
-                            raise RuntimeError(
-                                "主模型、备用模型及其超时重试均失败："
-                                f"{self._safe_error_summary(primary_exc)}；"
-                                f"{self._safe_error_summary(fallback_exc)}；"
-                                f"{self._safe_error_summary(retry_exc)}"
-                            ) from retry_exc
                 raise RuntimeError(
                     "主模型与备用模型图像识别均失败："
                     f"{self._safe_error_summary(primary_exc)}；"
