@@ -99,6 +99,11 @@ class TelegramBotNotifier:
         self.proxy = (
             proxy if proxy is not None else (os.environ.get("TG_PROXY") or None)
         )
+        from .networking import http_proxy_routes
+
+        self._proxy_routes = http_proxy_routes(
+            proxy if proxy is not None else "telegram"
+        )
 
     @property
     def configured(self) -> bool:
@@ -110,10 +115,11 @@ class TelegramBotNotifier:
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         if len(text) > 4000:
             text = f"{text[:3950]}\n…内容过长已截断"
-        client_kwargs = {"timeout": 10.0}
-        if self.proxy:
-            client_kwargs["proxy"] = self.proxy
         for attempt in range(3):
+            route = self._proxy_routes[attempt % len(self._proxy_routes)]
+            client_kwargs = {"timeout": 10.0, "trust_env": False}
+            if route:
+                client_kwargs["proxy"] = route
             try:
                 async with httpx.AsyncClient(**client_kwargs) as client:
                     response = await client.post(

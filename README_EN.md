@@ -60,6 +60,12 @@ Docker environment variables still take precedence. The fallback can also be
 configured with `OPENAI_FALLBACK_API_KEY`, `OPENAI_FALLBACK_BASE_URL`,
 `OPENAI_FALLBACK_MODEL`, and `OPENAI_FALLBACK_IMAGE_TIMEOUT`.
 
+Primary/fallback proxy fields are independent. Set them in the LLM page or use
+`OPENAI_PROXY` / `OPENAI_FALLBACK_PROXY` (environment overrides the file).
+Use `direct` (default), `telegram` (the last successful Telegram route when the
+model client is created), or an explicit HTTP/SOCKS5 proxy URL. System HTTP proxy
+variables are ignored. Existing vision timeouts still apply.
+
 The WebUI discovers `<account>.session` files in the configured session
 directory. The Docker image defaults to the current `/opt/tg-signer` directory.
 You can change it under **Basic Settings** or set `TG_SIGNER_SESSION_DIR`.
@@ -203,6 +209,30 @@ For example:
 ```sh
 export TG_PROXY=socks5://127.0.0.1:7890
 ```
+
+Optionally set `TG_PROXY_FALLBACK=socks5://backup-router:port`. Both routes must
+be reachable from the container and support Telegram MTProto/Bot API traffic.
+Startup failure tries the other route; a working backup stays selected until
+it fails. Notifications can use the backup too. Never commit proxy credentials.
+
+### Recovery and safe check-in retries
+
+Each account has one shared Client/recovery owner. Startup attempts have a
+20-second timeout; after trying both routes, backoff is 30/60/120/300 seconds,
+within an approximately 30-minute recovery window (plus cleanup time).
+Exhaustion has a five-minute cooldown to avoid queued workers restarting that
+window. Check-ins record failure and wait for their next schedule; exhausted
+Automation listeners exit with an error and can be restarted after checking the
+proxy. Old sessions/background workers are retired before closing SQLite.
+Kurigram is pinned to the validated 2.2.25; upgrades require adapter regression tests.
+
+Tasks that have not sent actions can wait for recovery. Sent commands/callbacks
+are never automatically replayed due to connection loss, since a timeout may
+still mean the bot accepted the action. Concurrent scheduled/manual execution
+of the same account/task is rejected; per-run handlers are removed on exit.
+Recovery is logged locally and, when configured, sends one recovery notice per
+account. Telegram notifications cannot be guaranteed during an outage. Check
+proxy connectivity before manually rerunning tasks with one-attempt challenges.
 
 ### Login
 

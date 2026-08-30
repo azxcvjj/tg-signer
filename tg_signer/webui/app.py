@@ -531,6 +531,14 @@ class LLMConfigBlock:
                     max=20,
                     step=1,
                 ).classes("w-48")
+                self.primary_proxy = ui.input(
+                    label="主模型代理",
+                    placeholder="direct / telegram / socks5://主机:端口",
+                ).classes("min-w-[360px]")
+            ui.label(
+                "代理填 direct 表示直连，telegram 跟随 Telegram 当前线路，"
+                "也可填写独立 HTTP/SOCKS5 代理地址。主、备用模型分别配置。"
+            ).classes("text-sm text-gray-500")
             self.primary_status = ui.label("").classes("text-sm text-gray-500")
 
         with ui.card().classes("w-full shadow-md"):
@@ -559,6 +567,10 @@ class LLMConfigBlock:
                     max=20,
                     step=1,
                 ).classes("w-48")
+                self.fallback_proxy = ui.input(
+                    label="备用模型代理",
+                    placeholder="direct / telegram / socks5://主机:端口",
+                ).classes("min-w-[360px]")
             self.fallback_status = ui.label("").classes("text-sm text-gray-500")
             with ui.row().classes("gap-2"):
                 ui.button("保存大模型配置", icon="save", on_click=self.save)
@@ -579,6 +591,8 @@ class LLMConfigBlock:
         self.primary_api_key.value = ""
         self.primary_base_url.value = effective.get("base_url") or ""
         self.primary_model.value = effective.get("model") or "gpt-4o"
+        self.primary_proxy.value = effective.get("proxy") or "direct"
+        self.fallback_proxy.value = effective.get("fallback_proxy") or "direct"
         self.primary_timeout.value = float(
             effective.get("image_timeout", DEFAULT_IMAGE_TIMEOUT)
         )
@@ -618,6 +632,8 @@ class LLMConfigBlock:
             self.primary_model,
             self.primary_timeout,
             self.primary_status,
+            self.primary_proxy,
+            self.fallback_proxy,
             self.fallback_enabled,
             self.fallback_api_key,
             self.fallback_base_url,
@@ -665,6 +681,8 @@ class LLMConfigBlock:
                 fallback_image_timeout=float(
                     self.fallback_timeout.value or DEFAULT_FALLBACK_IMAGE_TIMEOUT
                 ),
+                proxy=self._clean(self.primary_proxy.value) or "direct",
+                fallback_proxy=self._clean(self.fallback_proxy.value) or "direct",
             )
             self.load()
             ui.notify("大模型配置已保存，后续识别立即生效", type="positive")

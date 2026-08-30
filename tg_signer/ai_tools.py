@@ -13,6 +13,7 @@ from typing_extensions import Optional, TypedDict
 if TYPE_CHECKING:
     from openai import AsyncOpenAI  # 在性能弱的机器上导入openai包实在有些慢
 
+from tg_signer.networking import http_proxy_routes
 from tg_signer.utils import UserInput, print_to_user
 
 DEFAULT_MODEL = "gpt-4o"
@@ -41,6 +42,8 @@ class OpenAIConfig(TypedDict, total=False):
     fallback_base_url: Optional[str]
     fallback_model: Optional[str]
     fallback_image_timeout: float
+    proxy: Optional[str]
+    fallback_proxy: Optional[str]
 
 
 class OpenAIConfigManager:
@@ -75,7 +78,11 @@ class OpenAIConfigManager:
         fallback_base_url: str = None,
         fallback_model: str = None,
         fallback_image_timeout: float = DEFAULT_FALLBACK_IMAGE_TIMEOUT,
+        proxy: str = "direct",
+        fallback_proxy: str = "direct",
     ):
+        http_proxy_routes(proxy)
+        http_proxy_routes(fallback_proxy)
         config_file = self.get_config_file()
         config = OpenAIConfig(
             api_key=api_key,
@@ -86,6 +93,8 @@ class OpenAIConfigManager:
             fallback_base_url=fallback_base_url,
             fallback_model=fallback_model,
             fallback_image_timeout=fallback_image_timeout,
+            proxy=proxy,
+            fallback_proxy=fallback_proxy,
         )
         config_file.parent.mkdir(parents=True, exist_ok=True)
         with open(config_file, "w", encoding="utf-8") as fp:
@@ -108,6 +117,8 @@ class OpenAIConfigManager:
             FALLBACK_MODEL_ENV: "fallback_model",
             IMAGE_TIMEOUT_ENV: "image_timeout",
             FALLBACK_IMAGE_TIMEOUT_ENV: "fallback_image_timeout",
+            "OPENAI_PROXY": "proxy",
+            "OPENAI_FALLBACK_PROXY": "fallback_proxy",
         }
         for env_name, config_name in env_mappings.items():
             value = os.environ.get(env_name)
@@ -145,12 +156,22 @@ class OpenAIConfigManager:
 def get_openai_client(
     api_key: str = None,
     base_url: str = None,
+    proxy: str = "direct",
     **kwargs,
 ) -> Optional["AsyncOpenAI"]:
-    from openai import AsyncOpenAI, OpenAIError
+    from openai import AsyncOpenAI, DefaultAsyncHttpxClient, OpenAIError
 
     try:
-        return AsyncOpenAI(api_key=api_key, base_url=base_url, **kwargs)
+        return AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            http_client=DefaultAsyncHttpxClient(
+                proxy=http_proxy_routes(proxy)[0],
+                trust_env=False,
+            ),
+            max_retries=0,
+            **kwargs,
+        )
     except OpenAIError:
         return None
 
@@ -158,7 +179,9 @@ def get_openai_client(
 class AITools:
     def __init__(self, cfg: OpenAIConfig):
         self.client = get_openai_client(
-            api_key=cfg["api_key"], base_url=cfg.get("base_url")
+            api_key=cfg["api_key"],
+            base_url=cfg.get("base_url"),
+            proxy=cfg.get("proxy") or "direct",
         )
         self.default_model = cfg.get("model") or DEFAULT_MODEL
         self.image_timeout = max(
@@ -172,6 +195,7 @@ class AITools:
             self.fallback_client = get_openai_client(
                 api_key=fallback_api_key,
                 base_url=cfg.get("fallback_base_url"),
+                proxy=cfg.get("fallback_proxy") or "direct",
             )
         self.fallback_image_timeout = max(
             float(

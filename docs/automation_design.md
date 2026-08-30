@@ -1,5 +1,11 @@
 # Automation 设计文档
 
+连接生命周期由 `connection.ManagedConnectionMixin` 和 `_kurigram/session.py`
+集中管理。启动成功后才启动 startup/timer 协程，后台重连按账号合并，不创建第二个
+Client。清理保留 handler 注册、移除旧 dispatcher worker/队列，连接恢复失败事件
+唤醒 Automation 并退出。该适配层依赖已固定的 Kurigram 2.2.25 内部结构，升级时需
+覆盖取消、半初始化、旧 Session 迟到重连及多消费者引用计数的回归测试。
+
 ## 1. 文档目标
 
 本文用于说明 `tg_signer/automation` 子系统的设计与运行机制，帮助开发者在不依赖作者口头说明的情况下，快速完成以下任务：

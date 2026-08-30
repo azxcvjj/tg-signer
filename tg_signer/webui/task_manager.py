@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from tg_signer.automation import UserAutomation
-from tg_signer.core import UserSigner, get_proxy
+from tg_signer.core import UserSigner, get_proxy, sign_task_running
 from tg_signer.sign_notifications import (
     SignNotificationSettingsStore,
     TelegramBotNotifier,
@@ -192,6 +192,10 @@ class SignerTaskManager:
     async def run_once(self, spec: TaskSpec) -> TaskSnapshot:
         spec = self._validate(spec)
         async with self._lock:
+            if sign_task_running(
+                spec.session_dir, spec.account, spec.workdir, spec.task_name
+            ):
+                raise ValueError("该账号的此任务正在执行，请勿重复运行")
             managed = self._tasks.get(spec.key)
             if managed is None:
                 managed = _ManagedTask(spec=spec, snapshot=TaskSnapshot())

@@ -24,6 +24,7 @@ from tg_signer.config import (
     TimerTriggerConfig,
     TriggerConfig,
 )
+from tg_signer.connection import ConnectionRecoveryError
 from tg_signer.core import BaseUserWorker, get_now
 
 from .handlers import (
@@ -201,21 +202,32 @@ class UserAutomation(BaseUserWorker[AutomationConfig]):
         self.log(f"Automation 消息 handler group: {handler_group}")
         startup_tasks: list[asyncio.Task] = []
         timer_task: asyncio.Task | None = None
+        waiters = []
         try:
-            # startup trigger 每条规则只在进程启动后执行一次。
-            startup_tasks = [
-                asyncio.create_task(self.run_startup(rule))
-                for rule in cfg.rules
-                if rule.enabled and self._has_trigger(rule, "startup")
-            ]
-            self.log(f"startup 任务数: {len(startup_tasks)}", level="DEBUG")
-            # timer trigger 统一由轮询调度循环驱动。
-            timer_task = asyncio.create_task(self.timer_loop())
             async with self.app:
+                # Do not launch actions before connection initialization finishes.
+                startup_tasks = [
+                    asyncio.create_task(self.run_startup(rule))
+                    for rule in cfg.rules
+                    if rule.enabled and self._has_trigger(rule, "startup")
+                ]
+                timer_task = asyncio.create_task(self.timer_loop())
                 self.log("开始自动化运行...")
-                await idle()
+                failure_event = getattr(self.app, "connection_failed", None)
+                if failure_event is None:
+                    await idle()
+                else:
+                    waiters = [
+                        asyncio.create_task(idle()),
+                        asyncio.create_task(failure_event.wait()),
+                    ]
+                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                    if failure_event.is_set():
+                        raise ConnectionRecoveryError(
+                            "账号连接恢复失败，Automation 已停止，请检查代理后重新启动"
+                        )
         finally:
-            tasks = [*startup_tasks]
+            tasks = [*startup_tasks, *waiters]
             if timer_task:
                 tasks.append(timer_task)
             for task in tasks:

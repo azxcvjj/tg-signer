@@ -201,11 +201,13 @@ async def test_client_context_manager_reference_counting_and_start_stop(
         await asyncio.sleep(0)
         start_stop_calls.append("start")
         self._fake_started = True
+        self.is_connected = self.is_initialized = True
 
     async def fake_stop(self):
         await asyncio.sleep(0)
         start_stop_calls.append("stop")
         self._fake_started = False
+        self.is_connected = self.is_initialized = False
 
     monkeypatch.setattr(core.Client, "start", fake_start)
     monkeypatch.setattr(core.Client, "stop", fake_stop)
@@ -292,6 +294,8 @@ async def test_client_context_manager_rolls_back_connection_error_during_start(
 ):
     import tg_signer.core as core
 
+    monkeypatch.setattr("tg_signer.connection.RECOVERY_BUDGET", 0)
+
     start_calls = 0
 
     async def fake_start(self):
@@ -305,7 +309,7 @@ async def test_client_context_manager_rolls_back_connection_error_during_start(
     client = get_client(name="acct", workdir=tmp_path)
     key = client.key
 
-    with pytest.raises(ConnectionError, match="temporary network issue"):
+    with pytest.raises(ConnectionError, match="连接恢复超时"):
         async with client:
             pass
 
@@ -1879,6 +1883,9 @@ def test_normal_run_skips_username_resolution_errors_per_chat(signer_factory):
         key = "dummy-app"
 
         def add_handler(self, *_args, **_kwargs):
+            return None
+
+        def remove_handler(self, *_args, **_kwargs):
             return None
 
         async def __aenter__(self):

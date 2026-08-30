@@ -74,6 +74,19 @@ def make_spec(tmp_path: Path, task_name="daily", account="alice") -> TaskSpec:
     )
 
 
+@pytest.mark.asyncio
+async def test_run_once_rejects_currently_executing_scheduled_task(
+    tmp_path, monkeypatch
+):
+    manager = SignerTaskManager(worker_factory=FakeWorkerFactory())
+    spec = make_spec(tmp_path)
+    monkeypatch.setattr(
+        "tg_signer.webui.task_manager.sign_task_running", lambda *_: True
+    )
+    with pytest.raises(ValueError, match="正在执行"):
+        await manager.run_once(spec)
+
+
 def make_automation_spec(
     tmp_path: Path, task_name="claim", account="alice"
 ) -> TaskSpec:

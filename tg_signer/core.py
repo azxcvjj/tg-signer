@@ -11,6 +11,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from datetime import time as dt_time
+from itertools import count
 from typing import (
     Annotated,
     Awaitable,
@@ -23,7 +24,6 @@ from typing import (
     TypeVar,
     Union,
 )
-from urllib import parse
 
 import httpx
 from croniter import CroniterBadCronError, croniter
@@ -65,7 +65,10 @@ from tg_signer.config import (
 )
 
 from ._kurigram import SafeGetForumTopics
+from ._kurigram.session import install_session_adapter
 from .ai_tools import AITools, OpenAIConfigManager
+from .connection import ConnectionRecoveryError, ManagedConnectionMixin
+from .networking import proxy_dict
 from .notification.server_chan import sc_send
 from .sign_notifications import (
     SignNotificationSettingsStore,
@@ -80,6 +83,7 @@ logger = logging.getLogger("tg-signer")
 DICE_EMOJIS = ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰")
 
 Session.START_TIMEOUT = 5  # 原始超时时间为2秒，但一些代理访问会超时，所以这里调大一点
+install_session_adapter()
 
 OPENAI_USE_PROMPT = "当前任务需要配置大模型，请确保运行前正确设置`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`等环境变量，或通过`tg-signer llm-config`持久化配置。"
 
@@ -175,18 +179,31 @@ _API_MIN_INTERVAL_SECONDS = 0.35
 _API_FLOODWAIT_PADDING_SECONDS = 0.5
 _API_MAX_FLOODWAIT_RETRIES = 2
 _CLIENT_SQLITE_LOCK_RETRY_DELAYS = (0.5, 1.0, 2.0)
+_SIGN_HANDLER_GROUPS = count(100000)
+_ACTIVE_SIGN_TASKS: set[tuple[str, str, str]] = set()
+
+
+def sign_task_running(session_dir, account, workdir, task_name) -> bool:
+    key = (
+        str(pathlib.Path(session_dir).joinpath(account).resolve()),
+        str(pathlib.Path(workdir).resolve()),
+        task_name,
+    )
+    return key in _ACTIVE_SIGN_TASKS
+
 
 RouteKey = tuple[ChatId, Optional[int]]
 get_timezone = _get_timezone
 
 
-class Client(SafeGetForumTopics, BaseClient):
+class Client(ManagedConnectionMixin, SafeGetForumTopics, BaseClient):
     def __init__(self, name: str, *args, **kwargs):
         key = kwargs.pop("key", None)
         super().__init__(name, *args, **kwargs)
         self.key = key or str(pathlib.Path(self.workdir).joinpath(self.name).resolve())
         self._context_refs = 0
         self._lifecycle_lock = asyncio.Lock()
+        self._init_connection_management()
         if self.in_memory and not self.session_string:
             self.load_session_string()
             self.storage = SQLiteStorage(
@@ -197,17 +214,13 @@ class Client(SafeGetForumTopics, BaseClient):
             )
 
     async def _close_storage_after_failed_start(self) -> None:
-        if self.is_connected or getattr(self.storage, "conn", None) is None:
-            return
-        try:
-            await self.storage.close()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("关闭启动失败的 Session 存储连接时出错: %s", exc)
+        await self._cleanup_shielded()
 
     async def _start_with_retry(self) -> None:
         retry_delays = iter(_CLIENT_SQLITE_LOCK_RETRY_DELAYS)
         while True:
             try:
+                self._closing = False
                 await self.start()
                 return
             except sqlite3.OperationalError as exc:
@@ -230,27 +243,35 @@ class Client(SafeGetForumTopics, BaseClient):
 
     async def __aenter__(self):
         async with self._lifecycle_lock:
-            if self._context_refs == 0:
+            if self._context_refs == 0 or not self.is_initialized:
                 try:
-                    await self._start_with_retry()
-                except ConnectionError:
-                    if not self.is_connected:
-                        await self._close_storage_after_failed_start()
-                        self._rollback_failed_enter()
-                        raise
+                    await self._connect_with_recovery()
                 except BaseException:
-                    await self._close_storage_after_failed_start()
-                    self._rollback_failed_enter()
+                    # Existing Automation/signing contexts still own their refs.
+                    # The failing entrant has not acquired one yet.
                     raise
             self._context_refs += 1
             return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
+        # Release the reference before waiting for lifecycle ownership. Otherwise
+        # two simultaneous exits could both wait behind a 30-minute recovery.
+        self._context_refs = max(self._context_refs - 1, 0)
+        if self._context_refs:
+            return
+        if self._recovery_task:
+            if not self._recovery_task.done():
+                self._recovery_task.cancel()
+                await asyncio.gather(self._recovery_task, return_exceptions=True)
         async with self._lifecycle_lock:
-            self._context_refs = max(self._context_refs - 1, 0)
             if self._context_refs == 0:
                 try:
-                    await self.stop()
+                    stop_task = asyncio.create_task(self.stop())
+                    try:
+                        await asyncio.shield(stop_task)
+                    except asyncio.CancelledError:
+                        await stop_task
+                        raise
                 except ConnectionError:
                     pass
 
@@ -283,17 +304,7 @@ def get_api_config():
 
 
 def get_proxy(proxy: str = None):
-    proxy = proxy or os.environ.get("TG_PROXY")
-    if proxy:
-        r = parse.urlparse(proxy)
-        return {
-            "scheme": r.scheme,
-            "hostname": r.hostname,
-            "port": r.port,
-            "username": r.username,
-            "password": r.password,
-        }
-    return None
+    return proxy_dict(proxy or os.environ.get("TG_PROXY"))
 
 
 def get_client(
@@ -454,6 +465,11 @@ class BaseUserWorker(Generic[ConfigT]):
                     if wait_for > 0:
                         await asyncio.sleep(wait_for)
                 try:
+                    recovery = getattr(self.app, "_recovery_task", None)
+                    if recovery is not None and not recovery.done():
+                        raise ConnectionError(
+                            "Telegram 正在恢复连接，本次动作未自动重发"
+                        )
                     result = await call()
                     _API_LAST_CALL_AT[key] = loop.time()
                     return result
@@ -471,6 +487,11 @@ class BaseUserWorker(Generic[ConfigT]):
                         level="WARNING",
                     )
                     await asyncio.sleep(wait_seconds)
+                except OSError:
+                    session = getattr(self.app, "session", None)
+                    if session is not None and hasattr(session, "retired"):
+                        self.app.request_recovery(session)
+                    raise
 
     def ask_for_config(self):
         raise NotImplementedError
@@ -1179,14 +1200,11 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
     async def normal_run(
         self, num_of_dialogs=20, only_once: bool = False, force_rerun: bool = False
     ):
-        if self.user is None:
-            await self.login(num_of_dialogs, print_chat=True)
-
         config = self.load_config(self.cfg_cls)
         if config.requires_ai:
             self.ensure_ai_cfg()
 
-        sign_record = self.load_sign_record()
+        sign_record = {}
         chat_ids = [c.chat_id for c in config.chats]
 
         async def sign_once():
@@ -1273,29 +1291,64 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             return True
 
         while True:
-            self.log(f"为以下Chat添加消息回调处理函数：{chat_ids}")
-            self.app.add_handler(
-                MessageHandler(self.on_message, filters.chat(chat_ids))
-            )
-            self.app.add_handler(
-                EditedMessageHandler(self.on_edited_message, filters.chat(chat_ids))
-            )
+            now = get_now()
+            task_key = (self.app.key, str(self.workdir.resolve()), self.task_name)
+            claimed = task_key not in _ACTIVE_SIGN_TASKS
+            if not claimed and only_once:
+                raise RuntimeError("同账号的该任务正在执行，请勿重复运行")
+            handlers = []
+            group = next(_SIGN_HANDLER_GROUPS)
             try:
-                async with self.app:
-                    now = get_now()
-                    self.log(f"当前时间: {now}")
-                    now_date_str = str(now.date())
-                    self.context = self.ensure_ctx()
-                    if need_sign(now_date_str):
-                        await sign_once()
-
-            except (OSError, errors.Unauthorized) as e:
-                logger.exception(e)
-                await asyncio.sleep(30)
-                continue
+                if claimed:
+                    _ACTIVE_SIGN_TASKS.add(task_key)
+                    if self.user is None:
+                        await self.login(num_of_dialogs, print_chat=True)
+                    async with self.app:
+                        sign_record = self.load_sign_record()
+                        now = get_now()
+                        self.log(f"当前时间: {now}")
+                        self.context = self.ensure_ctx()
+                        if need_sign(str(now.date())):
+                            handlers = [
+                                MessageHandler(self.on_message, filters.chat(chat_ids)),
+                                EditedMessageHandler(
+                                    self.on_edited_message, filters.chat(chat_ids)
+                                ),
+                            ]
+                            for handler in handlers:
+                                self.app.add_handler(handler, group=group)
+                            await sign_once()
+                else:
+                    self.log("同账号的该任务已在执行，本次定时触发跳过")
+            except (OSError, errors.Unauthorized) as exc:
+                reason = (
+                    str(exc)
+                    if isinstance(exc, ConnectionRecoveryError)
+                    else f"Telegram 连接/授权异常：{type(exc).__name__}；未自动重跑"
+                )
+                self.log(reason, level="ERROR")
+                self.sign_record_store.upsert_task_result(
+                    DailyTaskResult(
+                        run_date=str(now.date()),
+                        account=self._account,
+                        task_name=self.task_name,
+                        status="failed",
+                        started_at=now.isoformat(),
+                        finished_at=get_now().isoformat(),
+                        error_message=reason,
+                    )
+                )
+                if only_once:
+                    raise
+            finally:
+                for handler in handlers:
+                    self.app.remove_handler(handler, group=group)
+                if claimed:
+                    _ACTIVE_SIGN_TASKS.discard(task_key)
 
             if only_once:
                 break
+            now = get_now()
             cron_it = croniter(self._validate_sign_at(config.sign_at), now)
             next_run: datetime = cron_it.next(datetime) + timedelta(
                 seconds=random.randint(0, int(config.random_seconds))

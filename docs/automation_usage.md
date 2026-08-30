@@ -1,5 +1,10 @@
 # Automation 使用说明
 
+连接恢复：Automation 和签到共享账号级连接恢复及 `TG_PROXY_FALLBACK` 备用线路。
+startup/timer 动作在连接初始化完成后才启动；连接恢复时保留当前 handler group，
+但不会重放断线期间已经执行的动作。恢复窗口耗尽后监听退出并在 WebUI 显示错误，
+排除代理故障后手动启动即可。详情见 README“断线恢复与签到安全”。
+
 ## 1. 它是做什么的
 Automation 是一个“规则引擎”：
 - 当某个事件发生（消息到来、定时到点、程序启动）
