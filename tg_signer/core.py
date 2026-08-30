@@ -243,7 +243,9 @@ class Client(ManagedConnectionMixin, SafeGetForumTopics, BaseClient):
 
     async def __aenter__(self):
         async with self._lifecycle_lock:
-            if self._context_refs == 0 or not self.is_initialized:
+            # A last exit may be queued behind a new entrant. Zero references
+            # does not imply the still-initialized transport has stopped yet.
+            if not (self.is_connected and self.is_initialized):
                 try:
                     await self._connect_with_recovery()
                 except BaseException:

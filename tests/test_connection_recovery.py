@@ -83,6 +83,34 @@ async def test_failover_uses_backup_and_concurrent_entries_share_start(
 
 
 @pytest.mark.asyncio
+async def test_entrant_before_last_exit_reuses_initialized_transport(
+    monkeypatch, tmp_path
+):
+    client = get_client("test", workdir=tmp_path)
+    ready(client)
+    client._context_refs = 1
+    start = AsyncMock()
+    monkeypatch.setattr(client, "_connect_with_recovery", start)
+
+    # Queue an entrant first, then release the last reference while both wait
+    # for lifecycle ownership. The initialized transport is still reusable.
+    await client._lifecycle_lock.acquire()
+    entrant = asyncio.create_task(client.__aenter__())
+    await asyncio.sleep(0)
+    exiting = asyncio.create_task(client.__aexit__(None, None, None))
+    await asyncio.sleep(0)
+    assert client._context_refs == 0
+    client._lifecycle_lock.release()
+    await asyncio.wait_for(asyncio.gather(entrant, exiting), timeout=1)
+
+    start.assert_not_awaited()
+    assert client._context_refs == 1
+    assert client.is_connected and client.is_initialized
+    await client.__aexit__(None, None, None)
+    assert not client.is_connected and not client.is_initialized
+
+
+@pytest.mark.asyncio
 async def test_network_failure_cools_down_waiting_tasks(monkeypatch, tmp_path):
     monkeypatch.setattr(connection, "RECOVERY_BUDGET", 0)
     client = get_client("test", workdir=tmp_path)
