@@ -11,6 +11,7 @@ def _clear_core_client_state():
     core._LOGIN_USERS.clear()
     core._API_ASYNC_LOCKS.clear()
     core._API_LAST_CALL_AT.clear()
+    core._CHAT_EXECUTION_LOCKS.clear()
     core._ACTIVE_SIGN_TASKS.clear()
     from tg_signer.networking import prefer_telegram_proxy
 

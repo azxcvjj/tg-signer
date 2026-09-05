@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from tg_signer.automation.engine import UserAutomation
 from tg_signer.automation.handlers import register_builtin_handlers
-from tg_signer.automation.models import RuleStateStore
+from tg_signer.automation.models import Event, RuleStateStore
 from tg_signer.config import (
     AutomationConfig,
     FilterConfig,
@@ -37,7 +37,10 @@ class AutomationHarness(UserAutomation):
         self._tick_seconds = 1.0
         self._message_cache = defaultdict(OrderedDict)
         self._message_cache_limit = 200
-        self.app = SimpleNamespace(forward_messages=lambda *args, **kwargs: None)
+        self.app = SimpleNamespace(
+            key="test-account-key",
+            forward_messages=lambda *args, **kwargs: None,
+        )
 
 
 @dataclass
@@ -72,6 +75,37 @@ class DummyMessage:
 def make_worker(tmp_path):
     """构造 UserAutomation 的测试替身。"""
     return AutomationHarness(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_rule_waits_for_shared_chat_execution_lock(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from tg_signer.core import get_chat_execution_lock
+
+    worker = make_worker(tmp_path)
+    run_unlocked = AsyncMock()
+    monkeypatch.setattr(worker, "_run_rule_unlocked", run_unlocked)
+    rule = RuleConfig(id="r1", triggers=[], handlers=[])
+    event = Event(
+        type="message",
+        chat_id=123,
+        message=DummyMessage(text="hello", chat=DummyChat(id=123)),
+        now=datetime.now(timezone.utc),
+        trigger_id="trigger",
+        rule_id="r1",
+    )
+    lock = get_chat_execution_lock(worker.app.key, 123, None)
+    await lock.acquire()
+    task = asyncio.create_task(worker._run_rule(rule, event))
+    await asyncio.sleep(0)
+
+    assert not task.done()
+    run_unlocked.assert_not_awaited()
+
+    lock.release()
+    await task
+    run_unlocked.assert_awaited_once_with(rule, event)
 
 
 def test_match_filter_variants(tmp_path):

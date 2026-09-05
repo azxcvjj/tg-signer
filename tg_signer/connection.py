@@ -16,6 +16,7 @@ from .sign_notifications import TelegramBotNotifier
 logger = logging.getLogger("tg-signer")
 START_TIMEOUT = 20.0
 RECOVERY_BUDGET = 30 * 60.0
+RECOVERY_CALL_WAIT_TIMEOUT = 60.0
 RETRY_DELAYS = (30.0, 60.0, 120.0, 300.0)
 
 
@@ -35,6 +36,9 @@ class ManagedConnectionMixin:
         self._notice_tasks = set()
         self._recovery_failed_until = 0.0
         self.connection_failed = asyncio.Event()
+        self._deferred_recovery_depth = 0
+        self._deferred_recovery_session = None
+        self._callback_recovery_lock = asyncio.Lock()
         self._proxy_routes = telegram_proxies(proxy_url(self.proxy))
         self._proxy_index = 0
 
@@ -132,11 +136,57 @@ class ManagedConnectionMixin:
     def request_recovery(self, session):
         if self._closing or self._starting or session.retired:
             return
+        if self._deferred_recovery_depth:
+            self._deferred_recovery_session = session
+            return
         if self._recovery_task is not None and not self._recovery_task.done():
             return
         self._recovery_task = asyncio.create_task(
             self._recover_background(), name=f"tg-connection:{self.name}"
         )
+
+    async def defer_recovery(self) -> None:
+        """Delay Session.restart while a callback result is being correlated."""
+        await self._callback_recovery_lock.acquire()
+        self._deferred_recovery_depth += 1
+
+    def finish_deferred_recovery(self, *, recover: bool) -> None:
+        if self._deferred_recovery_depth <= 0:
+            return
+        self._deferred_recovery_depth -= 1
+        if self._deferred_recovery_depth:
+            return
+        session = self._deferred_recovery_session
+        self._deferred_recovery_session = None
+        if recover:
+            session = session or self.session
+            if session is not None and hasattr(session, "retired"):
+                self.request_recovery(session)
+        self._callback_recovery_lock.release()
+
+    async def wait_for_recovery(
+        self, timeout: float = RECOVERY_CALL_WAIT_TIMEOUT
+    ) -> None:
+        """Wait for the shared account recovery without cancelling it on timeout."""
+        recovery = self._recovery_task
+        if recovery is None or recovery.done():
+            if self.connection_failed.is_set():
+                raise ConnectionRecoveryError("Telegram 连接恢复失败，未发送本次动作")
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(recovery), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            # Resolve the boundary race in favour of a connection that recovered
+            # exactly as the task-local timeout elapsed.
+            if recovery.done() and self.is_connected and self.is_initialized:
+                return
+            raise ConnectionRecoveryError(
+                f"等待 Telegram 连接恢复超过 {int(timeout)} 秒，未发送本次动作"
+            ) from exc
+        if self.connection_failed.is_set() or not (
+            self.is_connected and self.is_initialized
+        ):
+            raise ConnectionRecoveryError("Telegram 连接恢复失败，未发送本次动作")
 
     async def _recover_background(self):
         try:

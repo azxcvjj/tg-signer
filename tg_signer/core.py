@@ -175,6 +175,7 @@ _LOGIN_USERS: dict[str, User] = {}
 
 _API_ASYNC_LOCKS: dict[str, asyncio.Lock] = {}
 _API_LAST_CALL_AT: dict[str, float] = {}
+_CHAT_EXECUTION_LOCKS: dict[tuple[str, ChatId, Optional[int]], asyncio.Lock] = {}
 _API_MIN_INTERVAL_SECONDS = 0.35
 _API_FLOODWAIT_PADDING_SECONDS = 0.5
 _API_MAX_FLOODWAIT_RETRIES = 2
@@ -193,6 +194,22 @@ def sign_task_running(session_dir, account, workdir, task_name) -> bool:
 
 
 RouteKey = tuple[ChatId, Optional[int]]
+
+
+def get_chat_execution_lock(
+    client_key: str,
+    chat_id: ChatId,
+    message_thread_id: Optional[int] = None,
+) -> asyncio.Lock:
+    """Return the shared execution lock for one account/chat/topic route."""
+    key = client_key, chat_id, message_thread_id
+    lock = _CHAT_EXECUTION_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CHAT_EXECUTION_LOCKS[key] = lock
+    return lock
+
+
 get_timezone = _get_timezone
 
 
@@ -448,6 +465,8 @@ class BaseUserWorker(Generic[ConfigT]):
         call: Callable[[], Awaitable[ApiCallResultT]],
         *,
         retry_on_floodwait: bool = True,
+        safe_to_retry: bool = False,
+        timeout: float | None = None,
     ) -> ApiCallResultT:
         key = self.app.key
         lock = _API_ASYNC_LOCKS.get(key)
@@ -456,8 +475,16 @@ class BaseUserWorker(Generic[ConfigT]):
             _API_ASYNC_LOCKS[key] = lock
 
         retries_left = _API_MAX_FLOODWAIT_RETRIES
+        safe_retries_left = 1 if safe_to_retry else 0
         while True:
+            # Never wait for account recovery while holding the API lock: another
+            # task may need the lock to finish before recovery can make progress.
+            await self.app.wait_for_recovery()
+            retry_after_recovery = False
             async with lock:
+                recovery = getattr(self.app, "_recovery_task", None)
+                if recovery is not None and not recovery.done():
+                    continue
                 loop = asyncio.get_running_loop()
                 last_called_at = _API_LAST_CALL_AT.get(key)
                 if last_called_at is not None:
@@ -467,12 +494,11 @@ class BaseUserWorker(Generic[ConfigT]):
                     if wait_for > 0:
                         await asyncio.sleep(wait_for)
                 try:
-                    recovery = getattr(self.app, "_recovery_task", None)
-                    if recovery is not None and not recovery.done():
-                        raise ConnectionError(
-                            "Telegram 正在恢复连接，本次动作未自动重发"
-                        )
-                    result = await call()
+                    pending = call()
+                    if timeout is None:
+                        result = await pending
+                    else:
+                        result = await asyncio.wait_for(pending, timeout=timeout)
                     _API_LAST_CALL_AT[key] = loop.time()
                     return result
                 except errors.FloodWait as e:
@@ -493,7 +519,16 @@ class BaseUserWorker(Generic[ConfigT]):
                     session = getattr(self.app, "session", None)
                     if session is not None and hasattr(session, "retired"):
                         self.app.request_recovery(session)
-                    raise
+                    if safe_retries_left <= 0:
+                        raise
+                    safe_retries_left -= 1
+                    retry_after_recovery = True
+            if retry_after_recovery:
+                self.log(
+                    f"{operation} 连接异常，恢复后重试一次只读请求",
+                    level="WARNING",
+                )
+                await self.app.wait_for_recovery()
 
     def ask_for_config(self):
         raise NotImplementedError
@@ -873,6 +908,8 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
             resolved_chat = await self._call_telegram_api(
                 "contacts.ResolveUsername",
                 lambda: self.app.get_chat(chat.chat_id),
+                safe_to_retry=True,
+                timeout=20.0,
             )
             resolved_route_key = self.get_route_key(
                 resolved_chat.id, chat.message_thread_id
@@ -1152,7 +1189,12 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 messages.append(message)
             return messages
 
-        messages = await self._call_telegram_api("messages.GetHistory", load_history)
+        messages = await self._call_telegram_api(
+            "messages.GetHistory",
+            load_history,
+            safe_to_retry=True,
+            timeout=20.0,
+        )
         route_key = self.get_runtime_route_key(chat)
         for message in messages:
             self.context.chat_messages[route_key][message.id] = message
@@ -1219,10 +1261,20 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                 route_key = None
                 try:
                     route_key = await self.resolve_chat_route_key(chat)
-                    self.context.sign_chats[route_key].append(chat)
-                    outcome = await self.sign_a_chat(chat)
-                    if outcome is None:
-                        outcome = ChatExecutionResult(success=True)
+                    chat_lock = get_chat_execution_lock(
+                        self.app.key, route_key[0], route_key[1]
+                    )
+                    async with chat_lock:
+                        self.context.sign_chats[route_key].append(chat)
+                        try:
+                            outcome = await self.sign_a_chat(chat)
+                            if outcome is None:
+                                outcome = ChatExecutionResult(success=True)
+                        finally:
+                            self.context.chat_messages[route_key].clear()
+                            self.context.live_messages[route_key].clear()
+                            self.context.pending_edited_messages[route_key].clear()
+                            self.context.callback_answers.clear()
                 except Exception as exc:
                     message = str(exc) or exc.__class__.__name__
                     self.log(f"签到失败: {message} \nchat: \n{chat}", level="ERROR")
@@ -1232,11 +1284,6 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                         error_message=message,
                     )
                 outcomes.append(outcome)
-                if route_key is not None:
-                    self.context.chat_messages[route_key].clear()
-                    self.context.live_messages[route_key].clear()
-                    self.context.pending_edited_messages[route_key].clear()
-                    self.context.callback_answers.clear()
                 await asyncio.sleep(config.sign_interval)
 
             finished_at = get_now()
@@ -1739,6 +1786,32 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         callback_data: Union[str, bytes],
         **kwargs,
     ) -> bool:
+        route_key = next(
+            (
+                key
+                for key, messages in self.context.chat_messages.items()
+                if key[0] == chat_id and message_id in messages
+            ),
+            None,
+        )
+        if route_key is None and self.context.waiting_message is not None:
+            waiting = self.context.waiting_message
+            if waiting.id == message_id and waiting.chat.id == chat_id:
+                route_key = self.get_route_key(
+                    chat_id, getattr(waiting, "message_thread_id", None)
+                )
+                if (
+                    route_key not in self.context.sign_chats
+                    and route_key[1] is not None
+                ):
+                    route_key = self.get_route_key(chat_id, None)
+        live_before = {
+            current_id: id(message)
+            for current_id, message in self.context.live_messages.get(
+                route_key, {}
+            ).items()
+        }
+        await client.defer_recovery()
         try:
             answer = await self._call_telegram_api(
                 "messages.GetBotCallbackAnswer",
@@ -1749,15 +1822,40 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
                     **kwargs,
                 ),
             )
+            client.finish_deferred_recovery(recover=False)
             callback_message = str(getattr(answer, "message", "") or "").strip()
             if callback_message:
                 self.context.callback_answers.append(callback_message)
                 self.log(f"按钮弹窗: {callback_message}")
             self.log("点击完成")
             return True
-        except (errors.BadRequest, TimeoutError) as e:
+        except errors.BadRequest as e:
+            client.finish_deferred_recovery(recover=False)
             self.log(e, level="ERROR")
             return False
+        except TimeoutError as e:
+            # Telegram may accept a callback and deliver the resulting bot message
+            # even when GetBotCallbackAnswer itself times out. Correlate only with
+            # this exact chat/topic to avoid hiding a real connection failure.
+            await asyncio.sleep(0)
+            live_after = self.context.live_messages.get(route_key, {})
+            accepted = route_key is not None and any(
+                current_id not in live_before or id(message) != live_before[current_id]
+                for current_id, message in live_after.items()
+            )
+            client.finish_deferred_recovery(recover=not accepted)
+            if accepted:
+                self.log(
+                    "Callback Answer 超时，但同一聊天已收到新消息或消息更新；"
+                    "视为点击已提交，不触发连接恢复",
+                    level="WARNING",
+                )
+                return True
+            self.log(e, level="ERROR")
+            return False
+        except BaseException as exc:
+            client.finish_deferred_recovery(recover=isinstance(exc, OSError))
+            raise
 
     async def schedule_messages(
         self,

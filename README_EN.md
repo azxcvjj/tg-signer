@@ -226,10 +226,16 @@ Automation listeners exit with an error and can be restarted after checking the
 proxy. Old sessions/background workers are retired before closing SQLite.
 Kurigram is pinned to the validated 2.2.25; upgrades require adapter regression tests.
 
-Tasks that have not sent actions can wait for recovery. Sent commands/callbacks
-are never automatically replayed due to connection loss, since a timeout may
-still mean the bot accepted the action. Concurrent scheduled/manual execution
-of the same account/task is rejected; per-run handlers are removed on exit.
+Tasks that have not entered a Telegram API call wait up to 60 seconds for the
+shared recovery. A task-local timeout does not cancel that recovery. Safe read
+operations retry at most once after recovery; invoked sends and callbacks are
+never replayed. If a Callback Answer times out but the same chat/topic already
+received a new or edited message, the click is treated as submitted without
+starting account recovery; success keywords still decide the final result.
+Signer and Automation flows for the same account/chat/topic execute serially,
+while different chats remain independent and share account-level API pacing.
+Concurrent scheduled/manual execution of the same account/task is rejected;
+per-run handlers are removed on exit.
 Recovery is logged locally and, when configured, sends one recovery notice per
 account. Telegram notifications cannot be guaranteed during an outage. Check
 proxy connectivity before manually rerunning tasks with one-attempt challenges.

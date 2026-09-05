@@ -287,3 +287,90 @@ async def test_api_timeout_requests_recovery_but_never_replays_action(
     await signer.app._recovery_task
     assert operation.await_count == 1
     assert recover.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_for_recovery_timeout_does_not_cancel_shared_recovery(tmp_path):
+    client = get_client("test", workdir=tmp_path)
+    release = asyncio.Event()
+
+    async def recover():
+        await release.wait()
+        ready(client)
+
+    recovery = asyncio.create_task(recover())
+    client._recovery_task = recovery
+    with pytest.raises(connection.ConnectionRecoveryError, match="等待"):
+        await client.wait_for_recovery(timeout=0.01)
+    assert not recovery.cancelled()
+    release.set()
+    await recovery
+
+
+@pytest.mark.asyncio
+async def test_safe_read_waits_for_recovery_and_retries_once(
+    signer_factory, monkeypatch
+):
+    signer = signer_factory()
+    signer.app.session = SimpleNamespace(retired=False)
+
+    async def recover():
+        await asyncio.sleep(0)
+        ready(signer.app)
+
+    monkeypatch.setattr(signer.app, "_recover_background", recover)
+    operation = AsyncMock(side_effect=[TimeoutError(), "ok"])
+
+    result = await signer._call_telegram_api(
+        "contacts.ResolveUsername",
+        operation,
+        safe_to_retry=True,
+        timeout=1,
+    )
+
+    assert result == "ok"
+    assert operation.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_pending_call_waits_for_recovery_without_holding_api_lock(
+    signer_factory,
+):
+    import tg_signer.core as core
+
+    signer = signer_factory()
+    release = asyncio.Event()
+
+    async def recover():
+        await release.wait()
+        ready(signer.app)
+
+    signer.app._recovery_task = asyncio.create_task(recover())
+    operation = AsyncMock(return_value="ok")
+    pending = asyncio.create_task(signer._call_telegram_api("test", operation))
+    await asyncio.sleep(0)
+
+    operation.assert_not_awaited()
+    assert not core._API_ASYNC_LOCKS[signer.app.key].locked()
+
+    release.set()
+    assert await pending == "ok"
+    operation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unsafe_write_is_not_retried_after_recovery(signer_factory, monkeypatch):
+    signer = signer_factory()
+    signer.app.session = SimpleNamespace(retired=False)
+
+    async def recover():
+        ready(signer.app)
+
+    monkeypatch.setattr(signer.app, "_recover_background", recover)
+    operation = AsyncMock(side_effect=TimeoutError())
+
+    with pytest.raises(TimeoutError):
+        await signer._call_telegram_api("messages.SendMessage", operation)
+    await signer.app._recovery_task
+
+    assert operation.await_count == 1

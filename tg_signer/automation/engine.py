@@ -25,7 +25,7 @@ from tg_signer.config import (
     TriggerConfig,
 )
 from tg_signer.connection import ConnectionRecoveryError
-from tg_signer.core import BaseUserWorker, get_now
+from tg_signer.core import BaseUserWorker, get_chat_execution_lock, get_now
 
 from .handlers import (
     get_handler,
@@ -512,6 +512,19 @@ class UserAutomation(BaseUserWorker[AutomationConfig]):
         return False
 
     async def _run_rule(self, rule: RuleConfig, event: Event) -> None:
+        if event.chat_id is None:
+            await self._run_rule_unlocked(rule, event)
+            return
+        message_thread_id = (
+            getattr(event.message, "message_thread_id", None)
+            if event.message is not None
+            else None
+        )
+        lock = get_chat_execution_lock(self.app.key, event.chat_id, message_thread_id)
+        async with lock:
+            await self._run_rule_unlocked(rule, event)
+
+    async def _run_rule_unlocked(self, rule: RuleConfig, event: Event) -> None:
         # 规则级变量 = 配置初始变量 + 持久化状态变量（后者覆盖前者）。
         ctx_vars = {**rule.vars, **self.state.get_rule_vars(rule.id)}
         self.log(

@@ -891,6 +891,19 @@ async def test_call_telegram_api_is_serialized_for_same_account(
     assert max_active == 1
 
 
+def test_chat_execution_lock_is_scoped_by_account_chat_and_topic():
+    import tg_signer.core as core
+
+    same_a = core.get_chat_execution_lock("account", 123, None)
+    same_b = core.get_chat_execution_lock("account", 123, None)
+    other_topic = core.get_chat_execution_lock("account", 123, 7)
+    other_account = core.get_chat_execution_lock("other", 123, None)
+
+    assert same_a is same_b
+    assert other_topic is not same_a
+    assert other_account is not same_a
+
+
 @pytest.mark.asyncio
 async def test_wait_for_send_text_passes_message_thread_id(signer_factory):
     signer = signer_factory()
@@ -1434,6 +1447,67 @@ async def test_request_callback_answer_reports_success_and_timeout(signer_factor
     ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
 
     assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_callback_timeout_with_same_chat_response_does_not_recover(
+    signer_factory,
+    monkeypatch,
+):
+    signer = signer_factory()
+    route_key = signer.get_route_key(123, None)
+    chat = SignChatV3(chat_id=123, actions=[])
+    original = _sequence_message(
+        "请选择功能",
+        [[InlineKeyboardButton("签到", callback_data="sign")]],
+    )
+    signer.context.sign_chats[route_key].append(chat)
+    signer.context.chat_messages[route_key][original.id] = original
+    signer.context.live_messages[route_key][original.id] = original
+
+    async def timeout_after_response(*args, **kwargs):
+        signer.context.live_messages[route_key][100] = SimpleNamespace(
+            id=100,
+            text="签到成功",
+        )
+        raise TimeoutError("timed out")
+
+    signer.app.session = SimpleNamespace(retired=False)
+    monkeypatch.setattr(signer.app, "request_callback_answer", timeout_after_response)
+
+    ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
+
+    assert ok is True
+    assert signer.app._deferred_recovery_depth == 0
+    assert signer.app._recovery_task is None
+
+
+@pytest.mark.asyncio
+async def test_callback_timeout_without_same_chat_response_starts_recovery(
+    signer_factory,
+    monkeypatch,
+):
+    signer = signer_factory()
+    route_key = signer.get_route_key(123, None)
+    original = _sequence_message(
+        "请选择功能",
+        [[InlineKeyboardButton("签到", callback_data="sign")]],
+    )
+    signer.context.sign_chats[route_key].append(SignChatV3(chat_id=123, actions=[]))
+    signer.context.chat_messages[route_key][original.id] = original
+    signer.context.live_messages[route_key][original.id] = original
+    signer.app.session = SimpleNamespace(retired=False)
+    recover = AsyncMock()
+    monkeypatch.setattr(signer.app, "_recover_background", recover)
+    callback = AsyncMock(side_effect=TimeoutError("timed out"))
+    monkeypatch.setattr(signer.app, "request_callback_answer", callback)
+
+    ok = await signer.request_callback_answer(signer.app, 123, 99, "answer")
+    await signer.app._recovery_task
+
+    assert ok is False
+    callback.assert_awaited_once()
+    recover.assert_awaited_once()
 
 
 @pytest.mark.asyncio
