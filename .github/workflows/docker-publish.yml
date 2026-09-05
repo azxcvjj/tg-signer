@@ -28,9 +28,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: cli
-            tag_suffix: ''
-            latest_tag: latest
           - target: webui
             tag_suffix: -webui
             latest_tag: latest-webui
